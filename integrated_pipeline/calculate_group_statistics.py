@@ -60,27 +60,34 @@ except ImportError:
 # ==============================================================================
 # 1. CONFIGURATION (Edit here for default runs)
 # ==============================================================================
-DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\CODEX_clusters-regions_masks_output_csv-test\output.csv"
-DEFAULT_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\group_statistics_output"
+DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\rois-FIB-DN-ftu-glom-all\rois-FIB-DN-ftu-glom-all_processed.parquet"
+DEFAULT_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\label_statistics_output"
 
 # Grouping settings
-GROUP_COLS = ["group", "mask_name"]                 # 1 or 2 columns, e.g. ["group"] or ["group", "mask_name"]
+GROUP_COLS = ["Label"]       # 1 or 2 columns, e.g. ["Region", "Label"] or ["group", "mask_name"]
 COMBINE_TWO_GROUPS = False             # False = faceted per 2nd column; True = combined "group | mask_name"
 ALPHA = 0.05                           # Significance threshold
 MIN_CLIFFS_DELTA = 0.147               # Biological significance cutoff: Negligible (<0.147), Small (0.147), Medium (0.33), Large (0.474)
 IGNORE_ZEROS = False                   # True = filter 0 values; False = keep 0s
 STATS_MODE = "nonparametric"           # "nonparametric" (default) or "parametric"
 
-# Sample / Biological Replicate Column (e.g. "Sample ID", "tissue_id", "sample_id", "Animal")
-SAMPLE_ID_CANDIDATES = ["Sample ID", "tissue_id", "sample_id"]
+# Normalization settings (applied per biological sample before group comparisons)
+# Options: "zscore", "robust" (median/IQR), "minmax", or None / False
+NORMALIZE_PER_SAMPLE: Optional[str] = "robust"
+
+# Sample / Biological Replicate Column (e.g. "Sample_ID", "Sample ID", "tissue_id", "sample_id", "Animal")
+SAMPLE_ID_CANDIDATES = ["Sample_ID", "Sample ID", "tissue_id", "sample_id"]
 
 # Dynamic vs. Custom Metric Selection:
 VALUE_COLS: Optional[List[str]] = None
 
 # Columns to exclude from automated numeric column detection
 EXCLUDE_COLS = [
-    "centroid_x", "centroid_y", "glom", "cluster_group_pct", 
-    "Unnamed: 0", "ROI Inst", "Label", "Sample ID", "tissue_id",
+    "centroid_x", "centroid_y", "Centroid_X", "Centroid_Y",
+    "glom", "Glom", "FTU instance", "cluster_group_pct",
+    "Unnamed: 0", "ROI Inst", "ROI_instance", "ROI_Number",
+    "Area_px", "Image_Width", "Image_Height", "slice_index",
+    "Label", "Sample ID", "Sample_ID", "tissue_id",
     "umap_1", "umap_2", "UMAP_1", "UMAP_2"
 ]
 
@@ -235,6 +242,80 @@ def detect_sample_column(df: pd.DataFrame) -> Optional[str]:
     return None
 
 
+def normalize_per_sample(
+    df: pd.DataFrame,
+    metrics: List[str],
+    sample_col: str,
+    method: str = "zscore",
+    ignore_zeros: bool = False
+) -> pd.DataFrame:
+    """
+    Normalizes numeric metrics within each biological sample to remove cross-sample
+    baseline gain and dynamic range offsets.
+    
+    Parameters:
+    -----------
+    df : pd.DataFrame
+        Input data table containing metrics and a sample identification column.
+    metrics : List[str]
+        Numeric columns to normalize.
+    sample_col : str
+        Column designating sample/tissue replicate.
+    method : str
+        'zscore': Standard score (x - mean) / std per sample.
+        'robust': (x - median) / IQR per sample.
+        'minmax': (x - min) / (max - min) per sample.
+    ignore_zeros : bool
+        Whether to exclude zero values when computing sample moments.
+    """
+    if not method or sample_col not in df.columns:
+        return df
+
+    method = str(method).lower().strip()
+    df_out = df.copy()
+
+    for s_id, sub_idx in df.groupby(sample_col).groups.items():
+        sub_vals = df_out.loc[sub_idx, metrics]
+        
+        if method == "zscore":
+            if ignore_zeros:
+                masked = sub_vals.where(sub_vals != 0)
+                mean = masked.mean()
+                std = masked.std().replace(0, np.nan)
+            else:
+                mean = sub_vals.mean()
+                std = sub_vals.std().replace(0, np.nan)
+            normed = (sub_vals - mean) / std
+        elif method == "robust":
+            if ignore_zeros:
+                masked = sub_vals.where(sub_vals != 0)
+                med = masked.median()
+                q75 = masked.quantile(0.75)
+                q25 = masked.quantile(0.25)
+            else:
+                med = sub_vals.median()
+                q75 = sub_vals.quantile(0.75)
+                q25 = sub_vals.quantile(0.25)
+            iqr = (q75 - q25).replace(0, np.nan)
+            normed = (sub_vals - med) / iqr
+        elif method == "minmax":
+            if ignore_zeros:
+                masked = sub_vals.where(sub_vals != 0)
+                v_min = masked.min()
+                v_max = masked.max()
+            else:
+                v_min = sub_vals.min()
+                v_max = sub_vals.max()
+            rng = (v_max - v_min).replace(0, np.nan)
+            normed = (sub_vals - v_min) / rng
+        else:
+            raise ValueError(f"Unsupported normalization method '{method}'. Supported: 'zscore', 'robust', 'minmax'.")
+
+        df_out.loc[sub_idx, metrics] = normed
+
+    return df_out
+
+
 def run_group_statistics_pipeline(
     df: pd.DataFrame,
     group_cols: List[str] = GROUP_COLS,
@@ -247,6 +328,7 @@ def run_group_statistics_pipeline(
     output_dir: Optional[str] = DEFAULT_OUTPUT_DIR,
     ignore_zeros: bool = IGNORE_ZEROS,
     exclude_cols: Optional[List[str]] = None,
+    normalize_method: Optional[str] = NORMALIZE_PER_SAMPLE,
     export_format: str = "both",
     export_csv: Optional[bool] = None,
     export_parquet: Optional[bool] = None
@@ -273,9 +355,17 @@ def run_group_statistics_pipeline(
     if not valid_metrics:
         raise ValueError("No valid numeric quantitative metric columns found to analyze.")
     
+    col_aliases = {"mask_name": "Label", "Label": "mask_name", "Region": "group"}
+    resolved_groups = []
     for g in group_cols:
-        if g not in df.columns:
+        if g in df.columns:
+            resolved_groups.append(g)
+        elif g in col_aliases and col_aliases[g] in df.columns:
+            print(f"[Info] Grouping column '{g}' not found; using alias '{col_aliases[g]}'.")
+            resolved_groups.append(col_aliases[g])
+        else:
             raise KeyError(f"Grouping column '{g}' not found in dataframe.")
+    group_cols = resolved_groups
             
     # Resolve biological sample column
     resolved_sample_col = sample_col if sample_col and sample_col in df.columns else detect_sample_column(df)
@@ -290,9 +380,20 @@ def run_group_statistics_pipeline(
         print(f"FDR Correction:     Benjamini-Hochberg (BH)")
         print(f"Effect Size:        Cliff's Delta (delta) [Threshold: |delta| >= {min_cliffs_delta}]")
         print(f"Sample Stratification: {resolved_sample_col if resolved_sample_col else 'None detected'}")
+    if normalize_method:
+        print(f"Per-Sample Norm:    {str(normalize_method).upper()} (sample col: {resolved_sample_col})")
     print("=" * 80)
 
     d = df.copy()
+    if normalize_method and resolved_sample_col:
+        print(f"Applying per-sample {str(normalize_method).upper()} normalization across '{resolved_sample_col}'...")
+        d = normalize_per_sample(
+            df=d,
+            metrics=valid_metrics,
+            sample_col=resolved_sample_col,
+            method=normalize_method,
+            ignore_zeros=ignore_zeros
+        )
     omnibus_records = []
     posthoc_records = []
     desc_records = []
@@ -692,6 +793,7 @@ def main():
     parser.add_argument("--min-delta", type=float, default=MIN_CLIFFS_DELTA, help="Minimum Cliff's delta threshold for biological significance")
     parser.add_argument("--mode", type=str, default=STATS_MODE, choices=["nonparametric", "parametric"], help="Statistical mode (nonparametric or parametric)")
     parser.add_argument("--sample-col", type=str, default=None, help="Biological sample/replicate column for stratified Wilcoxon")
+    parser.add_argument("--normalize", type=str, default=NORMALIZE_PER_SAMPLE, choices=["zscore", "robust", "minmax", "none"], help="Per-sample normalization method ('zscore', 'robust', 'minmax', or 'none')")
     parser.add_argument("--ignore-zeros", action="store_true", default=IGNORE_ZEROS, help="Ignore 0, NaN, and Inf values")
     args = parser.parse_args()
 
@@ -719,7 +821,8 @@ def main():
         mode=args.mode,
         sample_col=args.sample_col,
         output_dir=args.output,
-        ignore_zeros=args.ignore_zeros
+        ignore_zeros=args.ignore_zeros,
+        normalize_method=None if str(args.normalize).lower() in ["none", "false"] else args.normalize
     )
 
 
