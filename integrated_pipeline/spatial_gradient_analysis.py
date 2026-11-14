@@ -51,8 +51,8 @@ import seaborn as sns
 # 1. CONFIGURATION
 # ==============================================================================
 
-DEFAULT_INPUT_PARQUET = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\rois-FIB-DN-ftu-glom-all\rois-FIB-DN-ftu-glom-all_processed.parquet"
-DEFAULT_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\gradient_analysis_output"
+DEFAULT_INPUT_PARQUET = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all\af_ftu_rois-processed.parquet"
+DEFAULT_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\af_ftu-gradient_analysis_output"
 
 REGION_ORDER = [
     'outer cortex',
@@ -92,7 +92,7 @@ EXCLUDE_COLUMNS = [
     "FTU instance", "Region_Index", "glom", "Glom", "cluster_group_pct",
     "Unnamed: 0", "ROI Inst", "Label", "Sample ID", "Sample_ID",
     "tissue_id", "condition", "unit", "group", "grouping", "Image_Name",
-    "UID", "Vertices_JSON", "Region", "VISIUM_cell_identity", "FIB", "VISIUM_cell_state", "FTU"
+    "UID", "Vertices_JSON", "Region", "VISIUM_cell_identity", "FIB", "VISIUM_cell_state", "FTU", "pixel_size_um"
 ]
 
 
@@ -229,18 +229,18 @@ def compute_spatial_centers_and_projection(
       - 'Spatial_CM_Coordinate': Normalized depth [0.0 = Outer Capsule, 1.0 = Papilla]
       - 'Distance_to_Cortex_px': Continuous arc distance along the spine in pixels
       - 'Distance_to_Cortex_um': Continuous physical distance along the spine in micrometers (µm)
-      - 'Lateral_Distance_to_Spine_px': Perpendicular lateral distance to the spine
-      - 'Lateral_Distance_to_Spine_um': Lateral distance in micrometers (µm)
+      - 'Lateral_Distance_to_CM_Spine_px': Perpendicular lateral distance to the CM spine
+      - 'Lateral_Distance_to_CM_Spine_um': Lateral distance in micrometers (µm)
 
     Returns:
         (df_projected, sample_backbones_dict)
     """
     d = df.copy()
     d['Spatial_CM_Coordinate'] = np.nan
-    d['Distance_to_Capsule_px'] = np.nan
-    d['Distance_to_Capsule_um'] = np.nan
-    d['Lateral_Distance_to_Spine_px'] = np.nan
-    d['Lateral_Distance_to_Spine_um'] = np.nan
+    d['Distance_to_Cortex_px'] = np.nan
+    d['Distance_to_Cortex_um'] = np.nan
+    d['Lateral_Distance_to_CM_Spine_px'] = np.nan
+    d['Lateral_Distance_to_CM_Spine_um'] = np.nan
     sample_backbones: Dict[str, np.ndarray] = {}
 
     # Check if pixel_size_um or resolution exists in dataframe
@@ -1677,12 +1677,12 @@ def main():
     cells_csv_out = out_dir / "cortico_medullary_projected_cells.csv"
     df_proj['pixel_size_um'] = float(args.pixel_size_um)
     df_proj.to_parquet(cells_parquet_out, index=False)
-    # Save concise cell summary metadata CSV (key spatial columns to avoid 1GB raw matrix)
+
     spatial_summary_cols = [
         c for c in [
             'UID', 'Sample_ID', 'Centroid_X', 'Centroid_Y', 'Region', 'Canonical_Region', 'Glom',
-            'Spatial_CM_Coordinate', 'Distance_to_Capsule_px', 'Distance_to_Capsule_um',
-            'Lateral_Distance_to_Spine_px', 'Lateral_Distance_to_Spine_um', 'pixel_size_um'
+            'Spatial_CM_Coordinate', 'Distance_to_Cortex_px', 'Distance_to_Cortex_um',
+            'Lateral_Distance_to_CM_Spine_px', 'Lateral_Distance_to_CM_Spine_um', 'pixel_size_um'
         ] if c in df_proj.columns
     ]
     df_proj[spatial_summary_cols].to_csv(cells_csv_out, index=False)

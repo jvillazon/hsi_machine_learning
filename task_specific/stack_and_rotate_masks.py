@@ -16,8 +16,7 @@ Edit the index_to_file dictionary in the script as needed.
 import os
 import sys
 import numpy as np
-from tifffile import imread, imwrite
-
+import tifffile
 
 def main(input_folder, output_path, index_to_file):
     # input_folder: folder with .tif images
@@ -32,44 +31,31 @@ def main(input_folder, output_path, index_to_file):
         if not os.path.exists(img_path):
             print(f"File not found: {img_path}")
             continue
-        img = imread(img_path)
+
+        img = tifffile.memmap(img_path)
         if img.ndim != 2:  # If single channel, add channel dimension
             print(f"Warning: {img_path} is not 2D. Skipping.")
             continue
-        stack.append(img)
+        img = np.rot90(img, k=1, axes=(0, 1)).astype(np.uint8)
+        print(f"Shape: {img.shape}")
+        stack.append(img.astype(np.uint8))
         print(f"Loaded {img_path}")
 
     if not stack:
         print("No images loaded. Exiting.")
         return
-
-    stack_arr = np.stack(stack, axis=0)
-    print(f"Stacked array shape: {stack_arr.shape}")
-
-    # Rotate stack 90° counterclockwise (axis 1 and 2)
-    stack_rot = np.rot90(stack_arr, k=1, axes=(1, 2)).astype(np.uint8)
-    print(f"Rotated stack shape: {stack_rot.shape}")
-
-    # Save the rotated stack as a .tif
-    imwrite(output_path, stack_rot)
-    print(f"Saved stacked and rotated image to {output_path}")
+    with tifffile.TiffWriter(output_path, bigtiff=True) as tif:
+        for rotated_frame in stack:
+            tif.write(rotated_frame.astype(np.uint8), contiguous=True)
 
     # Save max projection for quick visualization
-    max_proj = np.max(stack_rot, axis=0)
+    max_proj = np.max(stack, axis=0)
     max_proj_path = os.path.splitext(output_path)[0] + "_max_projection.tif"
-    imwrite(max_proj_path, max_proj)
+    tifffile.imwrite(max_proj_path, max_proj)
     print(f"Saved max projection to {max_proj_path}")
 
 
 if __name__ == "__main__":
-    # Example usage:
-    # python stack_and_rotate_masks.py <input_folder> <output_path>
-    # Edit the dictionary below as needed for your use case
-    # if len(sys.argv) != 3:
-    #     print("Usage: python stack_and_rotate_masks.py <input_folder> <output_path>")
-    #     sys.exit(1)
-    # # Example: index_to_file = {"0": "CODEX-Cluster1-mask.tif", "1": "CODEX-Cluster2-mask.tif", ...}
-
     input_folder = r"C:\Users\jvill\Downloads\Clusters\Clusters"
     output_path = r"C:\Users\jvill\Downloads\Clusters\CODEX_clusters_stack.tif"
 

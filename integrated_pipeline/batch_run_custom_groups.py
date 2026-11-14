@@ -30,33 +30,97 @@ from calculate_group_statistics import (
     NORMALIZE_PER_SAMPLE
 )
 
-BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data"
-WAIT_PID = 40420
+BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\AF_FTU_statistics_output"
+WAIT_PID = None
 
 JOBS = [
+    # {
+    #     "name": "VISIUM_cell_identity_across_Label",
+    #     "group_cols": ["VISIUM_cell_identity", "Label"],
+    #     "folder_name": "VISIUM_cell_identity_Label_statistics_output",
+    #     "clean_col": "VISIUM_cell_identity"
+    # },
+    # {
+    #     "name": "VISIUM_cell_state_across_Label",
+    #     "group_cols": ["VISIUM_cell_state", "Label"],
+    #     "folder_name": "VISIUM_cell_state_Label_statistics_output",
+    #     "clean_col": "VISIUM_cell_state"
+    # },
+    # {
+    #     "name": "FIB_across_Label",
+    #     "group_cols": ["FIB", "Label"],
+    #     "folder_name": "FIB_Label_statistics_output",
+    #     "clean_col": "FIB"
+    # },
+    # {
+    #     "name": "VISIUM_cell_identity_across_Region",
+    #     "group_cols": ["VISIUM_cell_identity", "Region"],
+    #     "folder_name": "VISIUM_cell_identity_Region_statistics_output",
+    #     "clean_col": "VISIUM_cell_identity"
+    # },
+    # {
+    #     "name": "Region_across_VISIUM_cell_identity",
+    #     "group_cols": ["Region", "VISIUM_cell_identity"],
+    #     "folder_name": "Region_VISIUM_cell_identity_statistics_output",
+    #     "clean_col": "Region"
+    # },
+    # {
+    #     "name": "FTU_across_Region",
+    #     "group_cols": ["FTU", "Region"],
+    #     "folder_name": "FTU_Region_statistics_output",
+    #     "clean_col": "FTU"
+    # },
+    # {
+    #     "name": "Region_across_FTU",
+    #     "group_cols": ["Region","FTU"],
+    #     "folder_name": "Region_FTU_statistics_output",
+    #     "clean_col": "Region"
+    # },
+    # {
+    #     "name": "VISIUM_cell_identity_global",
+    #     "group_cols": ["VISIUM_cell_identity"],
+    #     "folder_name": "VISIUM_cell_identity_statistics_output",
+    #     "clean_col": "VISIUM_cell_identity"
+    # },
+    # {
+    #     "name": "FTU_global",
+    #     "group_cols": ["FTU"],
+    #     "folder_name": "FTU_statistics_output",
+    #     "clean_col": "FTU"
+    # },
+    # {
+    #     "name": "FIB_global",
+    #     "group_cols": ["FIB"],
+    #     "folder_name": "FIB_statistics_output",
+    #     "clean_col": "FIB"
+    # },
     {
-        "name": "VISIUM_cell_identity_across_Label",
-        "group_cols": ["VISIUM_cell_identity", "Label"],
-        "folder_name": "VISIUM_cell_identity_Label_statistics_output",
-        "clean_col": "VISIUM_cell_identity"
+        "name": "Label_global",
+        "group_cols": ["Label"],
+        "folder_name": "Label_statistics_output",
+        "clean_col": "Label"
     },
     {
-        "name": "VISIUM_cell_state_across_Label",
-        "group_cols": ["VISIUM_cell_state", "Label"],
-        "folder_name": "VISIUM_cell_state_Label_statistics_output",
-        "clean_col": "VISIUM_cell_state"
+        "name": "Label_across_Region",
+        "group_cols": ["Label","Region"],
+        "folder_name": "Label_Region_statistics_output",
+        "clean_col": "Label"
     },
     {
-        "name": "FIB_across_Label",
-        "group_cols": ["FIB", "Label"],
-        "folder_name": "FIB_Label_statistics_output",
-        "clean_col": "FIB"
+        "name": "Region_across_Label",
+        "group_cols": ["Region","Label"],
+        "folder_name": "Region_Label_statistics_output",
+        "clean_col": "Region"
     }
+
+
 ]
 
 
 def wait_for_process(pid: int):
     """Waits until the specified PID terminates."""
+    if pid is None:
+        return
     if not psutil.pid_exists(pid):
         print(f"[Info] PID {pid} is not running or already finished.")
         return
@@ -87,6 +151,9 @@ def main():
     # Give OS a moment to flush files
     time.sleep(3)
 
+    DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all\af_ftu_rois-processed.parquet"
+
+
     # 2. Load dataset
     print(f"\nLoading master parquet: {DEFAULT_DATA_PATH}")
     t0 = time.time()
@@ -95,7 +162,7 @@ def main():
 
     # 3. Process each job in sequence
     for i, job in enumerate(JOBS, 1):
-        g1, g2 = job["group_cols"]
+        group_cols = job["group_cols"]
         out_dir = os.path.join(BASE_OUTPUT_DIR, job["folder_name"])
         clean_col = job["clean_col"]
 

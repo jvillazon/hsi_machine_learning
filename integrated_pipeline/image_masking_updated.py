@@ -55,20 +55,20 @@ CONFIG = {
     # Root directory containing sample subdirectories
     'base_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root",
     'samples': None,  # List of sample folder names (e.g. ['S21-K21_198_3', 'S24-K21_273_3']), or None to process all matching folders in base_dir
-    'roi_file_pattern': "{sample_id}_rois-FIB-DN-ftu-glom-all.parquet",
+    'roi_file_pattern': "{sample_id}_af_ftu_rois-regions.parquet",
 
     # Output destination for the concatenated multi-sample Parquet dataset
-    'output_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\rois-FIB-DN-ftu-glom-all",
-    'output_filename': "rois-FIB-DN-ftu-glom-all.parquet",
+    'output_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all",
+    'output_filename': "af_ftu_rois.parquet",
     'save_per_sample_parquet': True,
-    'export_csv': False,
+    'export_csv': True,
 
     # Default ROI coordinate space resolution (µm per pixel) if not present in the ROI table.
-    'pixel_size_um': 1.0,
+    'pixel_size_um': 1,
 
     # Physical dilation distances (µm) converted via int(dilation_um / resolution)
-    'int_dilation_um': 2.0,
-    'col_dilation_um': 10.0,
+    'int_dilation_um': 2,
+    'col_dilation_um': 5,
 
     # Mask extraction parameters (used when extracting new ROI tables from 3D masks)
     'min_instance_size': 10,
@@ -530,11 +530,14 @@ class GeometryQuantifier:
         return f"df_{id(df)}"
 
     @staticmethod
-    def _dilate_labeled_canvas(labels: np.ndarray, dilation_px: int) -> np.ndarray:
+    def _dilate_labeled_canvas(labels: np.ndarray, dilation_px: int, tile_size: int = 4096) -> np.ndarray:
         """
         Expand all labeled ROI boundaries simultaneously by `dilation_px` pixels
         using a Euclidean distance transform (Voronoi-like expansion) so neighboring
         ROIs do not overwrite each other.
+
+        Uses tiled processing to prevent allocating multi-gigabyte index arrays
+        on large whole-slide image canvases.
         """
         if dilation_px <= 0:
             return labels
@@ -548,14 +551,57 @@ class GeometryQuantifier:
         x_min = max(0, int(active[1].min()) - dilation_px)
         x_max = min(labels.shape[1], int(active[1].max()) + dilation_px + 1)
 
-        sub = labels[y_min:y_max, x_min:x_max]
-        dist, (idx_y, idx_x) = ndi.distance_transform_edt(sub == 0, return_indices=True)
-        dilated_sub = sub.copy()
-        mask = (dist > 0) & (dist <= dilation_px)
-        dilated_sub[mask] = sub[idx_y[mask], idx_x[mask]]
+        sub_h = y_max - y_min
+        sub_w = x_max - x_min
 
+        # For smaller sub-canvases, compute in a single pass
+        if sub_h * sub_w < tile_size * tile_size:
+            sub = labels[y_min:y_max, x_min:x_max]
+            dist, (idx_y, idx_x) = ndi.distance_transform_edt(sub == 0, return_indices=True)
+            dilated_sub = sub.copy()
+            mask = (dist > 0) & (dist <= dilation_px)
+            dilated_sub[mask] = sub[idx_y[mask], idx_x[mask]]
+
+            out = labels.copy()
+            out[y_min:y_max, x_min:x_max] = dilated_sub
+            return out
+
+        # Tiled processing for large WSI canvases
         out = labels.copy()
-        out[y_min:y_max, x_min:x_max] = dilated_sub
+        pad = dilation_px + 2
+
+        for y0 in range(y_min, y_max, tile_size):
+            y1 = min(y_max, y0 + tile_size)
+            y0_pad = max(0, y0 - pad)
+            y1_pad = min(labels.shape[0], y1 + pad)
+
+            for x0 in range(x_min, x_max, tile_size):
+                x1 = min(x_max, x0 + tile_size)
+                x0_pad = max(0, x0 - pad)
+                x1_pad = min(labels.shape[1], x1 + pad)
+
+                tile_labels = labels[y0_pad:y1_pad, x0_pad:x1_pad]
+                if not np.any(tile_labels > 0):
+                    continue
+
+                dist, (iy, ix) = ndi.distance_transform_edt(tile_labels == 0, return_indices=True)
+                mask = (dist > 0) & (dist <= dilation_px)
+
+                # Map back to [y0:y1, x0:x1] within the padded tile
+                local_y0 = y0 - y0_pad
+                local_y1 = local_y0 + (y1 - y0)
+                local_x0 = x0 - x0_pad
+                local_x1 = local_x0 + (x1 - x0)
+
+                tile_mask = mask[local_y0:local_y1, local_x0:local_x1]
+                if np.any(tile_mask):
+                    tile_iy = iy[local_y0:local_y1, local_x0:local_x1]
+                    tile_ix = ix[local_y0:local_y1, local_x0:local_x1]
+
+                    target_slice = out[y0:y1, x0:x1]
+                    valid_fill = tile_mask & (target_slice == 0)
+                    target_slice[valid_fill] = tile_labels[tile_iy[valid_fill], tile_ix[valid_fill]]
+
         return out
 
     @staticmethod

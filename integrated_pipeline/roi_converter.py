@@ -216,7 +216,8 @@ def mask_to_gui_rois(
                         "Image_Height": final_h,
                     }
                     if img_pixel_size is not None:
-                        rec["pixel_size_um"] = round(float(img_pixel_size), 4)
+                        # rec["pixel_size_um"] = round(float(img_pixel_size), 4)
+                        rec["pixel_size_um"] = 0.65
 
                     records.append(rec)
 
@@ -454,6 +455,7 @@ def main():
     p_mask.add_argument("--min-size", type=int, default=10, help="Minimum pixel area for instance")
     p_mask.add_argument("--approx-eps", type=float, default=0.8, help="OpenCV approxPolyDP epsilon")
     p_mask.add_argument("--csv", action="store_true", help="Also export CSV")
+    p_mask.add_argument("--channel-labels", nargs="*", default=None, help="List of channel labels in order of channel index")
 
     # Subcommand: from-cells
     p_cells = subparsers.add_parser("from-cells", help="Convert raw per-vertex cell table + metadata to GUI ROIs")
@@ -480,6 +482,14 @@ def main():
             output_path=args.output,
             sample_id=args.sample_id,
             fov_number=args.fov_number,
+            channel_labels=[
+                'PT',
+                'CD',
+                'TAL',
+                'Glom',
+                'DCT'
+            ]
+            ,
             image_path=args.image,
             min_instance_size=args.min_size,
             approx_epsilon=args.approx_eps,

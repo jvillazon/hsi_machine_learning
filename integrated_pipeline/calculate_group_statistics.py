@@ -88,7 +88,8 @@ EXCLUDE_COLS = [
     "Unnamed: 0", "ROI Inst", "ROI_instance", "ROI_Number",
     "Area_px", "Image_Width", "Image_Height", "slice_index",
     "Label", "Sample ID", "Sample_ID", "tissue_id",
-    "umap_1", "umap_2", "UMAP_1", "UMAP_2"
+    "umap_1", "umap_2", "UMAP_1", "UMAP_2",
+    "pixel_size_um", "Pixel_Size_um", "FOV_Number"
 ]
 
 
@@ -273,6 +274,8 @@ def normalize_per_sample(
 
     method = str(method).lower().strip()
     df_out = df.copy()
+    # Cast metrics to float64 to ensure normalized calculations don't trigger incompatible float32 slice warnings
+    df_out[metrics] = df_out[metrics].astype(np.float64)
 
     for s_id, sub_idx in df.groupby(sample_col).groups.items():
         sub_vals = df_out.loc[sub_idx, metrics]
