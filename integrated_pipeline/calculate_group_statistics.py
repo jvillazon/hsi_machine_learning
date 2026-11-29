@@ -68,7 +68,7 @@ GROUP_COLS = ["Label"]       # 1 or 2 columns, e.g. ["Region", "Label"] or ["gro
 COMBINE_TWO_GROUPS = False             # False = faceted per 2nd column; True = combined "group | mask_name"
 ALPHA = 0.05                           # Significance threshold
 MIN_CLIFFS_DELTA = 0.147               # Biological significance cutoff: Negligible (<0.147), Small (0.147), Medium (0.33), Large (0.474)
-IGNORE_ZEROS = False                   # True = filter 0 values; False = keep 0s
+IGNORE_ZEROS = True                   # True = filter 0 values; False = keep 0s
 STATS_MODE = "nonparametric"           # "nonparametric" (default) or "parametric"
 
 # Normalization settings (applied per biological sample before group comparisons)
@@ -76,7 +76,7 @@ STATS_MODE = "nonparametric"           # "nonparametric" (default) or "parametri
 NORMALIZE_PER_SAMPLE: Optional[str] = "robust"
 
 # Sample / Biological Replicate Column (e.g. "Sample_ID", "Sample ID", "tissue_id", "sample_id", "Animal")
-SAMPLE_ID_CANDIDATES = ["Sample_ID", "Sample ID", "tissue_id", "sample_id"]
+SAMPLE_ID_CANDIDATES = ["Sample_ID", "Sample ID", "tissue_id", "sample_id", "Source_ID"]
 
 # Dynamic vs. Custom Metric Selection:
 VALUE_COLS: Optional[List[str]] = None
@@ -89,7 +89,7 @@ EXCLUDE_COLS = [
     "Area_px", "Image_Width", "Image_Height", "slice_index",
     "Label", "Sample ID", "Sample_ID", "tissue_id",
     "umap_1", "umap_2", "UMAP_1", "UMAP_2",
-    "pixel_size_um", "Pixel_Size_um", "FOV_Number"
+    "pixel_size_um", "Pixel_Size_um", "FOV_Number", "Instance_Label",
 ]
 
 

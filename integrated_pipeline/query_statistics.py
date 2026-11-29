@@ -27,7 +27,7 @@ from typing import List, Optional, Union, Dict, Tuple
 import pandas as pd
 import numpy as np
 
-DEFAULT_BASE_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\statistics_outputs"
+DEFAULT_BASE_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
 
 
 # ==============================================================================
@@ -231,7 +231,7 @@ def load_statistics_data(
 
 
 def query_significant_results(
-    data_dict: Dict[str, pd.DataFrame],
+    data_dict: Union[Dict[str, pd.DataFrame], pd.DataFrame],
     alpha: float = 0.05,
     use_fdr: bool = True,
     metrics: Optional[List[str]] = None,
@@ -247,11 +247,21 @@ def query_significant_results(
     facet_col: Optional[Union[str, List[str]]] = None,
     min_cliffs_delta: Optional[float] = None,
     effect_magnitudes: Optional[List[str]] = None,
-    test_type: str = "dunns_posthoc_fdr_cliffs_delta"
+    test_type: str = "dunns_posthoc_fdr_cliffs_delta",
+    analysis_context: Optional[Union[str, List[str]]] = None,
+    filter_both_zero: bool = False,
 ) -> pd.DataFrame:
     """
     Query significant results matching criteria across loaded data.
     """
+    if isinstance(data_dict, pd.DataFrame):
+        context = (
+            str(data_dict["analysis_context"].iloc[0])
+            if "analysis_context" in data_dict.columns and not data_dict.empty
+            else (analysis_context if isinstance(analysis_context, str) else "custom")
+        )
+        data_dict = {f"{context}::{test_type}": data_dict}
+
     matched_dfs = []
 
     for key, df in data_dict.items():
@@ -259,6 +269,25 @@ def query_significant_results(
             continue
 
         dff = df.copy()
+        if filter_both_zero and "median(A)" in dff.columns and "median(B)" in dff.columns:
+            dff = dff[~((dff["median(A)"] == 0) & (dff["median(B)"] == 0))]
+        if analysis_context:
+            context_values = (
+                [analysis_context]
+                if isinstance(analysis_context, str)
+                else analysis_context
+            )
+            context_lower = [str(value).lower() for value in context_values]
+            context_name = str(
+                dff["analysis_context"].iloc[0]
+                if "analysis_context" in dff.columns and not dff.empty
+                else key.split("::", 1)[0]
+            ).lower()
+            if not any(
+                value == context_name or value in context_name
+                for value in context_lower
+            ):
+                continue
 
         # Significance filter
         if test_type == "dunns_posthoc_fdr_cliffs_delta":
@@ -388,6 +417,539 @@ def query_significant_results(
         out["direction"] = out.apply(get_direction, axis=1)
 
     return out
+
+
+def query_directional_majority(
+    data_dict: Dict[str, pd.DataFrame],
+    target_groups: Union[str, List[str]],
+    direction: str = "higher",
+    majority_threshold: float = 0.80,
+    alpha: float = 0.05,
+    use_fdr: bool = True,
+    min_cliffs_delta: Optional[float] = None,
+    analysis_context: Optional[Union[str, List[str]]] = None,
+    **query_filters,
+) -> pd.DataFrame:
+    """
+    Find items/groups directionally significant against a majority of peers.
+
+    The query first retrieves all pairwise rows (including nonsignificant rows)
+    so missing or nonsignificant comparisons count against the majority. It then
+    reports one row per item, analysis context, facet, and target group.
+
+    ``target_groups`` are values of ``group_A``/``group_B`` such as ``"Glom"``.
+    ``direction`` must be ``"higher"``, ``"lower"``, or ``"any"``.
+    Additional filters are passed to ``query_significant_results``.
+    """
+    if direction not in {"higher", "lower", "any"}:
+        raise ValueError("direction must be 'higher', 'lower', or 'any'.")
+    if not 0 < majority_threshold <= 1:
+        raise ValueError("majority_threshold must be in the interval (0, 1].")
+
+    targets = (
+        [target_groups] if isinstance(target_groups, str) else list(target_groups)
+    )
+    target_lower = {str(value).lower() for value in targets}
+    all_pairs = query_significant_results(
+        data_dict=data_dict,
+        alpha=1.0,
+        use_fdr=use_fdr,
+        groups=targets,
+        group_mode="any",
+        analysis_context=analysis_context,
+        **query_filters,
+    )
+    if all_pairs.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for _, row in all_pairs.iterrows():
+        group_a = str(row.get("group_A", ""))
+        group_b = str(row.get("group_B", ""))
+        a_is_target = group_a.lower() in target_lower
+        b_is_target = group_b.lower() in target_lower
+        if a_is_target == b_is_target:
+            continue
+
+        target = group_a if a_is_target else group_b
+        counterpart = group_b if a_is_target else group_a
+        delta = pd.to_numeric(row.get("cliffs_delta"), errors="coerce")
+        if pd.isna(delta):
+            continue
+        target_delta = float(delta if a_is_target else -delta)
+        p_value = (
+            pd.to_numeric(row.get("q_fdr_bh"), errors="coerce")
+            if use_fdr
+            else pd.to_numeric(row.get("pval_raw"), errors="coerce")
+        )
+        significant = bool(pd.notna(p_value) and p_value < alpha)
+        if min_cliffs_delta is not None:
+            significant = significant and abs(target_delta) >= min_cliffs_delta
+
+        rows.append({
+            "analysis_context": row.get("analysis_context"),
+            "item": row.get("item"),
+            "facet_col": row.get("facet_col"),
+            "facet_name": row.get("facet_name"),
+            "target_group": target,
+            "counterpart_group": counterpart,
+            "target_cliffs_delta": target_delta,
+            "q_fdr_bh": row.get("q_fdr_bh"),
+            "pval_raw": row.get("pval_raw"),
+            "target_is_significantly_higher": significant and target_delta > 0,
+            "target_is_significantly_lower": significant and target_delta < 0,
+        })
+
+    directed = pd.DataFrame(rows)
+    if directed.empty:
+        return directed
+
+    group_cols = [
+        "analysis_context", "item", "facet_col", "facet_name", "target_group"
+    ]
+    summaries = []
+    for keys, group in directed.groupby(group_cols, dropna=False):
+        higher = group["target_is_significantly_higher"]
+        lower = group["target_is_significantly_lower"]
+        higher_fraction = float(higher.mean())
+        lower_fraction = float(lower.mean())
+        higher_majority = higher_fraction >= majority_threshold
+        lower_majority = lower_fraction >= majority_threshold
+        if direction == "higher" and not higher_majority:
+            continue
+        if direction == "lower" and not lower_majority:
+            continue
+        if direction == "any" and not (higher_majority or lower_majority):
+            continue
+
+        summary = dict(zip(group_cols, keys))
+        summary.update({
+            "n_counterparts": int(len(group)),
+            "n_significantly_higher": int(higher.sum()),
+            "fraction_significantly_higher": higher_fraction,
+            "n_significantly_lower": int(lower.sum()),
+            "fraction_significantly_lower": lower_fraction,
+            "majority_direction": (
+                "higher" if higher_majority and not lower_majority
+                else "lower" if lower_majority and not higher_majority
+                else "mixed"
+            ),
+            "counterparts": ", ".join(sorted(group["counterpart_group"].unique())),
+        })
+        summaries.append(summary)
+
+    return pd.DataFrame(summaries).sort_values(
+        ["analysis_context", "item", "target_group"]
+    ).reset_index(drop=True)
+
+
+def generic_directional_comparison_summary(
+    data,
+    target_groups,
+    counterpart_groups=None,
+    *,
+    direction="any",
+    majority_threshold=0.80,
+    group_by="Label",
+    facet_col=None,
+    facets=None,
+    metric_pattern=None,
+    analysis_context=None,
+    alpha=0.05,
+    use_fdr=True,
+    min_cliffs_delta=0.147,
+    filter_both_zero=False,
+):
+    """
+    Summarize directional pairwise comparisons from a target-group perspective.
+
+    Pairwise detail is canonicalized as target versus counterpart:
+    ``group_A`` is always the target, ``group_B`` is always the counterpart,
+    and target-oriented effects are positive when the target is higher and
+    negative when the target is lower.
+    """
+    if isinstance(target_groups, str):
+        target_groups = [target_groups]
+    if isinstance(counterpart_groups, str):
+        counterpart_groups = [counterpart_groups]
+    elif counterpart_groups is not None and len(counterpart_groups) == 0:
+        counterpart_groups = None
+    if direction not in {"higher", "lower", "any"}:
+        raise ValueError("direction must be 'higher', 'lower', or 'any'")
+    if not 0 < majority_threshold <= 1:
+        raise ValueError("majority_threshold must be in (0, 1]")
+
+    target_lookup = {
+        str(value).strip().lower(): str(value)
+        for value in target_groups
+    }
+
+    pairs = query_significant_results(
+        data_dict=data,
+        alpha=1.0,
+        use_fdr=use_fdr,
+        groups=target_groups,
+        group_mode="any",
+        group_by=group_by,
+        metric_pattern=metric_pattern,
+        analysis_context=analysis_context,
+        facet_col=facet_col,
+        facets=facets,
+        test_type="dunns_posthoc_fdr_cliffs_delta",
+        filter_both_zero=filter_both_zero,
+    )
+    if pairs.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    counterpart_lookup = None
+    if counterpart_groups is not None:
+        counterpart_lookup = {
+            str(value).strip().lower()
+            for value in counterpart_groups
+        }
+
+    detail_rows = []
+    for _, row in pairs.iterrows():
+        raw_group_a = str(row.get("group_A", "")).strip()
+        raw_group_b = str(row.get("group_B", "")).strip()
+        raw_a_lower = raw_group_a.lower()
+        raw_b_lower = raw_group_b.lower()
+
+        if raw_a_lower in target_lookup:
+            target = target_lookup[raw_a_lower]
+            counterpart = raw_group_b
+            target_is_a = True
+        elif raw_b_lower in target_lookup:
+            target = target_lookup[raw_b_lower]
+            counterpart = raw_group_a
+            target_is_a = False
+        else:
+            continue
+
+        if (
+            counterpart_lookup is not None
+            and counterpart.strip().lower() not in counterpart_lookup
+        ):
+            continue
+
+        raw_delta = pd.to_numeric(
+            pd.Series([row.get("cliffs_delta")]),
+            errors="coerce",
+        ).iloc[0]
+        target_delta = (
+            float(raw_delta)
+            if target_is_a
+            else -float(raw_delta)
+            if pd.notna(raw_delta)
+            else np.nan
+        )
+
+        raw_diff = pd.to_numeric(
+            pd.Series([row.get("diff")]),
+            errors="coerce",
+        ).iloc[0]
+        if pd.notna(raw_diff):
+            target_diff = float(raw_diff) if target_is_a else -float(raw_diff)
+        else:
+            raw_median_a = pd.to_numeric(
+                pd.Series([row.get("median(A)")]),
+                errors="coerce",
+            ).iloc[0]
+            raw_median_b = pd.to_numeric(
+                pd.Series([row.get("median(B)")]),
+                errors="coerce",
+            ).iloc[0]
+            if target_is_a:
+                target_median = raw_median_a
+                counterpart_median = raw_median_b
+            else:
+                target_median = raw_median_b
+                counterpart_median = raw_median_a
+            target_diff = (
+                float(target_median - counterpart_median)
+                if pd.notna(target_median) and pd.notna(counterpart_median)
+                else np.nan
+            )
+
+        p_value = pd.to_numeric(
+            pd.Series([
+                row.get("q_fdr_bh")
+                if use_fdr
+                else row.get("pval_raw")
+            ]),
+            errors="coerce",
+        ).iloc[0]
+        raw_p = pd.to_numeric(
+            pd.Series([row.get("pval_raw")]),
+            errors="coerce",
+        ).iloc[0]
+
+        if target_is_a:
+            target_median = row.get("median(A)")
+            counterpart_median = row.get("median(B)")
+            target_n = row.get("N(A)")
+            counterpart_n = row.get("N(B)")
+        else:
+            target_median = row.get("median(B)")
+            counterpart_median = row.get("median(A)")
+            target_n = row.get("N(B)")
+            counterpart_n = row.get("N(A)")
+
+        canonical = row.to_dict()
+        canonical.update({
+            "original_group_A": raw_group_a,
+            "original_group_B": raw_group_b,
+            "original_cliffs_delta": float(raw_delta)
+            if pd.notna(raw_delta)
+            else np.nan,
+            "original_median_diff": float(raw_diff)
+            if pd.notna(raw_diff)
+            else np.nan,
+            "group_A": target,
+            "group_B": counterpart,
+            "A": target,
+            "B": counterpart,
+            "N(A)": target_n,
+            "N(B)": counterpart_n,
+            "median(A)": target_median,
+            "median(B)": counterpart_median,
+            "comparison": f"{target} vs {counterpart}",
+            "cliffs_delta": target_delta,
+            "diff": target_diff,
+            "target_group": target,
+            "counterpart_group": counterpart,
+            "target_cliffs_delta": target_delta,
+            "target_median_diff": target_diff,
+            "pval_raw": raw_p,
+            "p_value_for_direction": p_value,
+        })
+        detail_rows.append(canonical)
+
+    detail = pd.DataFrame(detail_rows)
+    if detail.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    detail["is_significant"] = (
+        detail["p_value_for_direction"].notna()
+        & detail["p_value_for_direction"].lt(alpha)
+        & detail["target_cliffs_delta"].abs().ge(min_cliffs_delta)
+    )
+    detail["pair_direction"] = np.where(
+        detail["target_cliffs_delta"] > 0,
+        "higher",
+        np.where(detail["target_cliffs_delta"] < 0, "lower", "equal"),
+    )
+
+    grouping_columns = [
+        "item",
+        "target_group",
+        "analysis_context",
+        "facet_col",
+        "facet_name",
+    ]
+    majority_rows = []
+
+    for keys, group in detail.groupby(grouping_columns, dropna=False):
+        n_total = int(group["counterpart_group"].nunique())
+        n_higher = int(
+            (
+                group["is_significant"]
+                & (group["pair_direction"] == "higher")
+            ).sum()
+        )
+        n_lower = int(
+            (
+                group["is_significant"]
+                & (group["pair_direction"] == "lower")
+            ).sum()
+        )
+        fraction_higher = n_higher / n_total if n_total else 0.0
+        fraction_lower = n_lower / n_total if n_total else 0.0
+
+        if direction == "higher":
+            qualifies = fraction_higher >= majority_threshold
+            majority_direction = "higher"
+        elif direction == "lower":
+            qualifies = fraction_lower >= majority_threshold
+            majority_direction = "lower"
+        else:
+            qualifies = (
+                fraction_higher >= majority_threshold
+                or fraction_lower >= majority_threshold
+            )
+            if fraction_higher >= majority_threshold:
+                majority_direction = "higher"
+            elif fraction_lower >= majority_threshold:
+                majority_direction = "lower"
+            else:
+                majority_direction = "mixed"
+
+        if qualifies:
+            majority_rows.append({
+                **dict(zip(grouping_columns, keys)),
+                "majority_direction": majority_direction,
+                "n_total_comparisons": n_total,
+                "n_significantly_higher": n_higher,
+                "n_significantly_lower": n_lower,
+                "fraction_significantly_higher": fraction_higher,
+                "fraction_significantly_lower": fraction_lower,
+            })
+
+    majority = pd.DataFrame(majority_rows)
+    if majority.empty:
+        return majority, detail, detail[
+            ~detail["is_significant"]
+        ].copy()
+
+    merge_columns = [
+        "_merge_item",
+        "_merge_target",
+        "_merge_context",
+        "_merge_facet_col",
+        "_merge_facet_name",
+    ]
+
+    def norm(value):
+        return str(value).strip().lower() if pd.notna(value) else ""
+
+    detail["_merge_item"] = detail["item"].map(norm)
+    detail["_merge_target"] = detail["target_group"].map(norm)
+    detail["_merge_context"] = detail["analysis_context"].map(norm)
+    detail["_merge_facet_col"] = detail["facet_col"].map(norm)
+    detail["_merge_facet_name"] = detail["facet_name"].map(norm)
+
+    majority["_merge_item"] = majority["item"].map(norm)
+    majority["_merge_target"] = majority["target_group"].map(norm)
+    majority["_merge_context"] = majority["analysis_context"].map(norm)
+    majority["_merge_facet_col"] = majority["facet_col"].map(norm)
+    majority["_merge_facet_name"] = majority["facet_name"].map(norm)
+
+    detail = detail.merge(
+        majority[
+            merge_columns
+            + [
+                "majority_direction",
+                "n_total_comparisons",
+                "n_significantly_higher",
+                "n_significantly_lower",
+                "fraction_significantly_higher",
+                "fraction_significantly_lower",
+            ]
+        ],
+        on=merge_columns,
+        how="inner",
+    ).drop(columns=merge_columns)
+
+    detail["follows_majority"] = (
+        detail["is_significant"]
+        & (detail["pair_direction"] == detail["majority_direction"])
+    )
+    detail["is_contrary"] = (
+        detail["is_significant"]
+        & (detail["pair_direction"] != detail["majority_direction"])
+        & detail["pair_direction"].isin(["higher", "lower"])
+    )
+    detail["is_nonsignificant_or_below_effect"] = ~detail["is_significant"]
+    detail["comparison_status"] = np.select(
+        [
+            detail["follows_majority"],
+            detail["is_contrary"],
+        ],
+        [
+            "majority_direction",
+            "contrary_direction",
+        ],
+        default="nonsignificant_or_below_effect",
+    )
+
+    summary_rows = []
+    summary_group_columns = grouping_columns + ["majority_direction"]
+    for keys, group in detail.groupby(summary_group_columns, dropna=False):
+        key_values = dict(zip(summary_group_columns, keys))
+        following = group[group["follows_majority"]].copy()
+        contrary = group[group["is_contrary"]].copy()
+        weaker = group[group["is_nonsignificant_or_below_effect"]].copy()
+        if following.empty:
+            continue
+
+        smallest_delta_row = following.loc[
+            following["target_cliffs_delta"].abs().idxmin()
+        ]
+        valid_diffs = following[following["target_median_diff"].notna()]
+        if valid_diffs.empty:
+            smallest_diff = np.nan
+            smallest_diff_comparison = None
+        else:
+            smallest_diff_row = valid_diffs.loc[
+                valid_diffs["target_median_diff"].abs().idxmin()
+            ]
+            smallest_diff = smallest_diff_row["target_median_diff"]
+            smallest_diff_comparison = smallest_diff_row["comparison"]
+        weakest_q_row = following.loc[
+            following["p_value_for_direction"].idxmax()
+        ]
+
+        summary_rows.append({
+            **key_values,
+            "n_total_comparisons": int(group["counterpart_group"].nunique()),
+            "n_following_majority": int(len(following)),
+            "n_contrary": int(len(contrary)),
+            "n_nonsignificant_or_below_effect": int(len(weaker)),
+            "fraction_following_majority": len(following) / len(group),
+            "following_comparisons": "; ".join(
+                sorted(following["comparison"].unique())
+            ),
+            "contrary_comparisons": "; ".join(
+                sorted(contrary["comparison"].unique())
+            ) or "(None)",
+            "nonqualifying_comparisons": "; ".join(
+                sorted(weaker["comparison"].unique())
+            ) or "(None)",
+            "minimum_abs_cliffs_delta": float(
+                abs(smallest_delta_row["target_cliffs_delta"])
+            ),
+            "minimum_directional_cliffs_delta": float(
+                smallest_delta_row["target_cliffs_delta"]
+            ),
+            "weakest_cliffs_delta_comparison":
+                smallest_delta_row["comparison"],
+            "minimum_median_diff": (
+                float(smallest_diff)
+                if pd.notna(smallest_diff)
+                else np.nan
+            ),
+            "minimum_abs_median_diff": (
+                float(abs(smallest_diff))
+                if pd.notna(smallest_diff)
+                else np.nan
+            ),
+            "smallest_median_diff_comparison": smallest_diff_comparison,
+            "weakest_q_value": float(
+                weakest_q_row["p_value_for_direction"]
+            ),
+            "weakest_q_comparison": weakest_q_row["comparison"],
+        })
+
+    summary = pd.DataFrame(summary_rows)
+    if not summary.empty:
+        summary = summary.sort_values(
+            ["analysis_context", "item", "target_group", "facet_name"]
+        ).reset_index(drop=True)
+
+    contrary_pairs = detail[
+        detail["is_contrary"]
+        | detail["is_nonsignificant_or_below_effect"]
+    ].copy()
+    detail = detail.sort_values(
+        ["analysis_context", "item", "target_group", "counterpart_group"],
+        na_position="last",
+    ).reset_index(drop=True)
+    contrary_pairs = contrary_pairs.sort_values(
+        ["analysis_context", "item", "target_group", "counterpart_group"],
+        na_position="last",
+    ).reset_index(drop=True)
+
+    return summary, detail, contrary_pairs
 
 
 # ==============================================================================

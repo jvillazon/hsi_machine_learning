@@ -30,7 +30,7 @@ from calculate_group_statistics import (
     NORMALIZE_PER_SAMPLE
 )
 
-BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\AF_FTU_statistics_output"
+BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/gradient-analysis_output"
 WAIT_PID = None
 
 JOBS = [
@@ -94,50 +94,77 @@ JOBS = [
     #     "folder_name": "FIB_statistics_output",
     #     "clean_col": "FIB"
     # },
+    # {
+    #     "name": "Label_across_Region",
+    #     "group_cols": ["Label","Region"],
+    #     "folder_name": "Label_Region_statistics_output",
+    #     "clean_col": "Label"
+    # },
+    # {
+    #     "name": "Region_across_Label",
+    #     "group_cols": ["Region","Label"],
+    #     "folder_name": "Region_Label_statistics_output",
+    #     "clean_col": "Region"
+    # }
+
     {
-        "name": "Label_global",
-        "group_cols": ["Label"],
-        "folder_name": "Label_statistics_output",
-        "clean_col": "Label"
+        "name": "Unit_global",
+        "group_cols": ["unit"],
+        "folder_name": "unit_statistics_output",
+        "clean_col": "unit"
     },
-    {
-        "name": "Label_across_Region",
-        "group_cols": ["Label","Region"],
-        "folder_name": "Label_Region_statistics_output",
-        "clean_col": "Label"
+    #     {
+    #     "name": "Label_global",
+    #     "group_cols": ["Label"],
+    #     "folder_name": "Label_statistics_output",
+    #     "clean_col": "Label"
+    # },
+        {
+        "name": "Group_global",
+        "group_cols": ["group"],
+        "folder_name": "group_statistics_output",
+        "clean_col": "group"
     },
-    {
-        "name": "Region_across_Label",
-        "group_cols": ["Region","Label"],
-        "folder_name": "Region_Label_statistics_output",
+            {
+        "name": "Region_across_Group",
+        "group_cols": ["Region", "group"],
+        "folder_name": "Region_group_statistics_output",
         "clean_col": "Region"
-    }
+    },
+                {
+        "name": "Region_across_Unit",
+        "group_cols": ["Region", "unit"],
+        "folder_name": "Region_unit_statistics_output",
+        "clean_col": "Region"
+    },
+
+
 
 
 ]
 
 
-def wait_for_process(pid: int):
-    """Waits until the specified PID terminates."""
-    if pid is None:
-        return
-    if not psutil.pid_exists(pid):
-        print(f"[Info] PID {pid} is not running or already finished.")
-        return
-    try:
-        proc = psutil.Process(pid)
-        print(f"[Wait] Waiting for PID {pid} ({proc.name()}) to finish current run...")
-        while proc.is_running():
-            try:
-                status = proc.status()
-                if status == psutil.STATUS_ZOMBIE:
-                    break
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                break
-            time.sleep(5)
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
-        pass
-    print(f"[Complete] PID {pid} has finished!")
+# def wait_for_process(pid: int):
+#     """Waits until the specified PID terminates."""
+#     if pid is None:
+#         return
+#     if not psutil.pid_exists(pid):
+#         print(f"[Info] PID {pid} is not running or already finished.")
+#         return
+#     try:
+#         proc = psutil.Process(pid)
+#         print(f"[Wait] Waiting for PID {pid} ({proc.name()}) to finish current run...")
+#         while proc.is_running():
+#             try:
+#                 status = proc.status()
+#                 if status == psutil.STATUS_ZOMBIE:
+#                     break
+#             except (psutil.NoSuchProcess, psutil.AccessDenied):
+#                 break
+#             time.sleep(5)
+#     except (psutil.NoSuchProcess, psutil.AccessDenied):
+#         pass
+#     print(f"[Complete] PID {pid} has finished!")
 
 
 def main():
@@ -145,22 +172,21 @@ def main():
     print("BATCH GROUP STATISTICS QUEUE MANAGER")
     print("=" * 90)
 
-    # 1. Wait for current run to finish
-    wait_for_process(WAIT_PID)
-
-    # Give OS a moment to flush files
-    time.sleep(3)
-
-    DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all\af_ftu_rois-processed.parquet"
+    DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/WSI_data/Dataset_Root/rois-FIB-DN-ftu-glom-all/rois-FIB-DN-ftu-glom-all_processed.parquet"
 
 
-    # 2. Load dataset
+    # Load dataset
     print(f"\nLoading master parquet: {DEFAULT_DATA_PATH}")
     t0 = time.time()
-    df_master = pd.read_parquet(DEFAULT_DATA_PATH)
+    if DEFAULT_DATA_PATH.endswith(".parquet"):
+        df_master = pd.read_parquet(DEFAULT_DATA_PATH)
+    elif DEFAULT_DATA_PATH.endswith(".csv"):
+        df_master = pd.read_csv(DEFAULT_DATA_PATH)
+    else:
+        raise ValueError(f"Unsupported file format: {DEFAULT_DATA_PATH}")
     print(f"Loaded {len(df_master):,} rows x {len(df_master.columns)} columns in {time.time()-t0:.2f}s")
 
-    # 3. Process each job in sequence
+    #Process each job in sequence
     for i, job in enumerate(JOBS, 1):
         group_cols = job["group_cols"]
         out_dir = os.path.join(BASE_OUTPUT_DIR, job["folder_name"])

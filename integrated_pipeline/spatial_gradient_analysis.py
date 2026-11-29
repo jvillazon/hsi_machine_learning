@@ -29,6 +29,8 @@ import sys
 import time
 import re
 import argparse
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any, Union
 
@@ -51,8 +53,8 @@ import seaborn as sns
 # 1. CONFIGURATION
 # ==============================================================================
 
-DEFAULT_INPUT_PARQUET = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all\af_ftu_rois-processed.parquet"
-DEFAULT_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\af_ftu-gradient_analysis_output"
+DEFAULT_INPUT_PARQUET = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/WSI_data/Dataset_Root/rois-FIB-DN-ftu-glom-all/rois-FIB-DN-ftu-glom-all_processed.parquet"
+DEFAULT_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/gradient-analysis_output"
 
 REGION_ORDER = [
     'outer cortex',
@@ -83,6 +85,11 @@ CANONICAL_REGION_MAP = {
     'inner stripe': 'inner stripe',
     'inner medulla': 'inner medulla'
 }
+CM_SPLINE_VERSION = "cm-spline-v1"
+SIGNED_LATERAL_DISTANCE_CONVENTION = (
+    "Positive is the local left side of the directed cortex-to-medulla spine; "
+    "in image coordinates, this is upward when the spine runs right-to-left."
+)
 
 REGION_TIER_MAP = {region: i + 1 for i, region in enumerate(REGION_ORDER)}
 
@@ -159,6 +166,7 @@ def compute_extended_boundary_anchors(
     """
     if len(centers_arr) < 2:
         return centers_arr
+    
     # Outer cortex to Edge
     c_out = centers_arr[0]
     c_next = centers_arr[1]
@@ -185,7 +193,7 @@ def compute_extended_boundary_anchors(
     else:
         cortex_edge = c_out
     
-    # Inner Medulla to
+    # Inner Medulla to Papilla Edge
     c_in = centers_arr[-1]
     c_prev = centers_arr[-2]
     vec_in = c_in - c_prev
@@ -215,7 +223,7 @@ def compute_extended_boundary_anchors(
 def compute_spatial_centers_and_projection(
     df: pd.DataFrame,
     pixel_size_um: float = 0.65,
-    n_milestones: int = 5000
+    n_milestones: int = 10000
 ) -> Tuple[pd.DataFrame, Dict[str, np.ndarray]]:
     """
     Computes regional centers of mass per sample, extends the backbone to the
@@ -226,32 +234,31 @@ def compute_spatial_centers_and_projection(
     cortico-medullary trajectory (without coarse stick projections).
 
     Adds:
-      - 'Spatial_CM_Coordinate': Normalized depth [0.0 = Outer Capsule, 1.0 = Papilla]
-      - 'Distance_to_Cortex_px': Continuous arc distance along the spine in pixels
-      - 'Distance_to_Cortex_um': Continuous physical distance along the spine in micrometers (µm)
-      - 'Lateral_Distance_to_CM_Spine_px': Perpendicular lateral distance to the CM spine
-      - 'Lateral_Distance_to_CM_Spine_um': Lateral distance in micrometers (µm)
+      - 'spatial_cm_coordinate': Normalized depth [0.0 = Outer Capsule, 1.0 = Papilla]
+      - 'distance_to_cortex_px': Continuous arc distance along the spine in pixels
+      - 'distance_to_cortex_um': Continuous physical distance along the spine in micrometers (µm)
+      - 'lateral_disp_to_spine_px': Signed lateral distance to the CM spine
+      - 'lateral_disp_to_spine_um': Signed lateral distance in micrometers (µm)
 
     Returns:
         (df_projected, sample_backbones_dict)
     """
     d = df.copy()
-    d['Spatial_CM_Coordinate'] = np.nan
-    d['Distance_to_Cortex_px'] = np.nan
-    d['Distance_to_Cortex_um'] = np.nan
-    d['Lateral_Distance_to_CM_Spine_px'] = np.nan
-    d['Lateral_Distance_to_CM_Spine_um'] = np.nan
+    d['spatial_cm_coordinate'] = np.nan
+    d['distance_to_cortex_px'] = np.nan
+    d['distance_to_cortex_um'] = np.nan
+    d['lateral_disp_to_spine_px'] = np.nan
+    d['lateral_disp_to_spine_um'] = np.nan
+    d['CM_Spline_Version'] = CM_SPLINE_VERSION
     sample_backbones: Dict[str, np.ndarray] = {}
 
-    # Check if pixel_size_um or resolution exists in dataframe
-    col_map = {str(c).strip().lower(): c for c in d.columns}
-    resolved_res = pixel_size_um
-    for candidate in ("pixel_size_um", "pixel_size", "resolution_um", "resolution"):
-        if candidate in col_map:
-            valid_vals = pd.to_numeric(d[col_map[candidate]], errors='coerce').dropna()
-            if len(valid_vals) > 0 and float(valid_vals.iloc[0]) > 0:
-                resolved_res = float(valid_vals.iloc[0])
-                break
+    if 'pixel_size_um' in d.columns and d['pixel_size_um'].notna().any():
+        pixel_size_um = d['pixel_size_um'].dropna().iloc[0]
+        print(f"Using pixel_size_um from dataframe: {pixel_size_um:.4f} µm/px")
+    else:
+        print(f"Using default pixel_size_um: {pixel_size_um:.4f} µm/px")
+
+    resolved_res = float(pixel_size_um)
 
     for s_id, s_grp in d.groupby('Sample_ID'):
         # Compute centers of mass for each available region in this sample
@@ -275,20 +282,12 @@ def compute_spatial_centers_and_projection(
         extended_backbone = compute_extended_boundary_anchors(s_grp, centers_arr, reg_names_present)
         sample_backbones[str(s_id)] = extended_backbone
 
-        # 1. Smooth parametric spline through the anatomical nodes
+        # 1. Smooth parametric spline through the  anatomical nodes
         k_degree = min(3, len(extended_backbone) - 1)
-        # try:
 
         tck, u = splprep([extended_backbone[:, 0], extended_backbone[:, 1]], s=0, k=k_degree)
         u_dense = np.linspace(0, 1, n_milestones)
         spline_x, spline_y = splev(u_dense, tck)
-        # except Exception:
-        #     diffs = np.diff(extended_backbone, axis=0)
-        #     dists = np.sqrt(np.sum(diffs ** 2, axis=1))
-        #     cum_d = np.insert(np.cumsum(dists), 0, 0.0)
-        #     dense_d = np.linspace(0, cum_d[-1], n_milestones)
-        #     spline_x = np.interp(dense_d, cum_d, extended_backbone[:, 0])
-        #     spline_y = np.interp(dense_d, cum_d, extended_backbone[:, 1])
 
         spine_points = np.column_stack([spline_x, spline_y])
 
@@ -301,19 +300,64 @@ def compute_spatial_centers_and_projection(
         # 3. Fast cKDTree query across all cells in this sample
         tree = cKDTree(spine_points)
         pts = np.column_stack([s_grp['Centroid_X'].values, s_grp['Centroid_Y'].values])
-        lateral_dists, nearest_indices = tree.query(pts)
+        _, nearest_indices = tree.query(pts)
+
+        # The left normal uses Cartesian orientation, which corresponds to
+        # upward-positive lateral distance in image coordinates.
+        tangent_indices_before = np.maximum(nearest_indices - 1, 0)
+        tangent_indices_after = np.minimum(nearest_indices + 1, len(spine_points) - 1)
+        tangents = spine_points[tangent_indices_after] - spine_points[tangent_indices_before]
+        tangent_norms = np.linalg.norm(tangents, axis=1)
+        tangent_norms[tangent_norms == 0] = 1.0
+        tangents = tangents / tangent_norms[:, np.newaxis]
+        left_normals = np.column_stack([-tangents[:, 1], tangents[:, 0]])
+        nearest_points = spine_points[nearest_indices]
+        signed_lateral_dists = np.einsum("ij,ij->i", pts - nearest_points, left_normals)
 
         # 4. Assign continuous metrics
         arc_dists_px = cum_arc_dists[nearest_indices]
         coords_norm = milestone_coords[nearest_indices]
 
-        d.loc[s_grp.index, 'Spatial_CM_Coordinate'] = coords_norm
-        d.loc[s_grp.index, 'Distance_to_Cortex_px'] = arc_dists_px
-        d.loc[s_grp.index, 'Distance_to_Cortex_um'] = arc_dists_px * resolved_res
-        d.loc[s_grp.index, 'Lateral_Distance_to_CM_Spine_px'] = lateral_dists
-        d.loc[s_grp.index, 'Lateral_Distance_to_CM_Spine_um'] = lateral_dists * resolved_res
+        d.loc[s_grp.index, 'spatial_cm_coordinate'] = coords_norm
+        d.loc[s_grp.index, 'distance_to_cortex_px'] = arc_dists_px
+        d.loc[s_grp.index, 'distance_to_cortex_um'] = arc_dists_px * resolved_res
+        d.loc[s_grp.index, 'lateral_disp_to_spine_px'] = signed_lateral_dists
+        d.loc[s_grp.index, 'lateral_disp_to_spine_um'] = signed_lateral_dists * resolved_res
 
     return d, sample_backbones
+
+
+def validate_uids(original_df: pd.DataFrame, projected_df: pd.DataFrame) -> Dict[str, Any]:
+    """Compare UID membership, uniqueness, and order without changing either dataframe."""
+    report: Dict[str, Any] = {
+        "uid_column_present_in_original": "UID" in original_df.columns,
+        "uid_column_present_in_projected": "UID" in projected_df.columns,
+    }
+    if "UID" not in original_df.columns or "UID" not in projected_df.columns:
+        report.update({
+            "status": "missing_uid_column",
+            "original_row_count": int(len(original_df)),
+            "projected_row_count": int(len(projected_df)),
+        })
+        return report
+
+    original_uids = original_df["UID"].astype("string")
+    projected_uids = projected_df["UID"].astype("string")
+    original_set = set(original_uids.dropna())
+    projected_set = set(projected_uids.dropna())
+    report.update({
+        "status": "match" if original_set == projected_set else "mismatch",
+        "original_row_count": int(len(original_df)),
+        "projected_row_count": int(len(projected_df)),
+        "original_unique_uid_count": int(original_uids.nunique(dropna=True)),
+        "projected_unique_uid_count": int(projected_uids.nunique(dropna=True)),
+        "original_duplicate_uid_count": int(original_uids.duplicated(keep=False).sum()),
+        "projected_duplicate_uid_count": int(projected_uids.duplicated(keep=False).sum()),
+        "missing_from_projected": sorted(original_set - projected_set),
+        "only_in_projected": sorted(projected_set - original_set),
+        "row_order_matches": original_uids.tolist() == projected_uids.tolist(),
+    })
+    return report
 
 
 # ==============================================================================
@@ -334,7 +378,7 @@ def run_gradient_screening(
 
     results: List[Dict[str, Any]] = []
     tiers = df['Anatomical_Tier'].values
-    spatial_coords = df['Spatial_CM_Coordinate'].values
+    spatial_coords = df['spatial_cm_coordinate'].values
     samples = df['Sample_ID'].values if 'Sample_ID' in df.columns else np.full(len(df), 'Sample')
     unique_samples = np.unique(samples)
 
@@ -472,6 +516,1306 @@ def run_gradient_screening(
             res_df.loc[sorted_p_t.index, 'fdr_q_tier'] = q_vals_t
 
     return res_df
+
+
+def run_sample_gradient_screening(
+    df: pd.DataFrame,
+    feature_cols: List[str],
+    min_valid: int = 30,
+) -> pd.DataFrame:
+    """
+    Computes one monotonic-gradient result per sample and feature.
+
+    Cells are never pooled across samples. Positive rho means that the feature
+    increases with distance from cortex toward medulla; negative rho means it
+    decreases. FDR correction is performed across all sample-feature tests.
+    """
+    if 'Sample_ID' not in df.columns:
+        raise ValueError("Per-sample screening requires a 'Sample_ID' column.")
+
+    distance_col = 'spatial_cm_coordinate'
+    if distance_col not in df.columns:
+        raise ValueError(f"Projected data must contain '{distance_col}'.")
+
+    results: List[Dict[str, Any]] = []
+    for sample_id, sample_df in df.groupby('Sample_ID', dropna=False, sort=True):
+        distance = pd.to_numeric(sample_df[distance_col], errors='coerce').to_numpy()
+        for feature in feature_cols:
+            values = pd.to_numeric(sample_df[feature], errors='coerce').to_numpy()
+            valid = np.isfinite(distance) & np.isfinite(values)
+            n_valid = int(valid.sum())
+            if n_valid < min_valid:
+                continue
+
+            rho, p_value = stats.spearmanr(distance[valid], values[valid])
+            if not np.isfinite(rho):
+                continue
+            if rho > 0:
+                direction = "increases_toward_medulla"
+            elif rho < 0:
+                direction = "decreases_toward_medulla"
+            else:
+                direction = "no_monotonic_trend"
+
+            results.append({
+                'Sample_ID': sample_id,
+                'feature': feature,
+                'n_valid_cells': n_valid,
+                'distance_min_um': float(np.min(distance[valid])),
+                'distance_max_um': float(np.max(distance[valid])),
+                'spearman_rho': float(rho),
+                'spearman_p_value': float(p_value),
+                'monotonic_direction': direction,
+            })
+
+    result_df = pd.DataFrame(results)
+    if result_df.empty:
+        return result_df
+
+    valid_p = result_df['spearman_p_value'].notna()
+    result_df['fdr_q_value'] = np.nan
+    sorted_idx = result_df.loc[valid_p, 'spearman_p_value'].sort_values().index
+    n_tests = len(sorted_idx)
+    q_values = (
+        result_df.loc[sorted_idx, 'spearman_p_value'].to_numpy()
+        * n_tests
+        / np.arange(1, n_tests + 1)
+    )
+    q_values = np.minimum.accumulate(q_values[::-1])[::-1]
+    result_df.loc[sorted_idx, 'fdr_q_value'] = np.clip(q_values, 0.0, 1.0)
+    result_df['chemical_tag'] = result_df['feature'].map(classify_chemical_feature)
+    return result_df.sort_values(
+        ['Sample_ID', 'spearman_rho'], ascending=[True, False]
+    ).reset_index(drop=True)
+
+
+def summarize_sample_gradients(sample_gradient_df: pd.DataFrame) -> pd.DataFrame:
+    """Summarize independent sample-level tests for feature ranking and heatmaps."""
+    if sample_gradient_df.empty:
+        return pd.DataFrame()
+
+    grouped = sample_gradient_df.groupby('feature', sort=False)
+    summary = grouped.agg(
+        mean_spearman_rho=('spearman_rho', 'mean'),
+        mean_absolute_spearman_rho=('spearman_rho', lambda values: values.abs().mean()),
+        mean_fdr_q_value=('fdr_q_value', 'mean'),
+        n_samples=('Sample_ID', 'nunique'),
+        positive_direction_fraction=(
+            'spearman_rho', lambda values: float((values > 0).mean())
+        ),
+        negative_direction_fraction=(
+            'spearman_rho', lambda values: float((values < 0).mean())
+        ),
+    ).reset_index()
+    summary['direction_concordance'] = summary[
+        ['positive_direction_fraction', 'negative_direction_fraction']
+    ].max(axis=1)
+    summary['chemical_tag'] = summary['feature'].map(classify_chemical_feature)
+    return summary.sort_values(
+        'mean_spearman_rho', ascending=True
+    ).reset_index(drop=True)
+
+
+def generic_spatial_gradient_summary(
+    df: pd.DataFrame,
+    target_col: str,
+    target_values: Union[str, List[str]],
+    *,
+    counterpart_col: Optional[str] = None,
+    counterpart_values: Optional[Union[str, List[str]]] = None,
+    metric_pattern: Optional[Union[str, List[str]]] = None,
+    feature_cols: Optional[List[str]] = None,
+    min_valid: int = 30,
+    alpha: float = 0.05,
+    use_fdr: bool = True,
+    min_abs_rho: float = 0.30,
+    majority_threshold: float = 0.80,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Filter projected rows and run the per-sample spatial gradient screen.
+
+    Returns ``(summary, detail, deviating)``. Summary rows aggregate feature
+    results across biological samples, detail contains every sample-feature
+    test, and deviating contains weak, nonsignificant, or discordant tests.
+    """
+    if target_col not in df.columns:
+        raise ValueError(f"Target column '{target_col}' was not found.")
+    if counterpart_col is not None and counterpart_col not in df.columns:
+        raise ValueError(f"Counterpart column '{counterpart_col}' was not found.")
+    if not 0 < majority_threshold <= 1:
+        raise ValueError("majority_threshold must be in (0, 1]")
+    if min_abs_rho < 0:
+        raise ValueError("min_abs_rho must be non-negative")
+    if not 0 < alpha <= 1:
+        raise ValueError("alpha must be in (0, 1]")
+
+    def as_list(value):
+        return [value] if isinstance(value, str) else list(value)
+
+    target_values = as_list(target_values)
+    if counterpart_values is not None:
+        counterpart_values = as_list(counterpart_values)
+
+    if feature_cols is not None:
+        selected_features = [c for c in feature_cols if c in df.columns]
+    else:
+        numeric_cols = df.select_dtypes(include=[np.number]).columns
+        selected_features = [
+            c for c in numeric_cols
+            if c not in EXCLUDE_COLUMNS
+            and c not in {'Anatomical_Tier', 'spatial_cm_coordinate'}
+        ]
+
+    if metric_pattern is not None:
+        patterns = as_list(metric_pattern)
+        selected_features = [
+            c for c in selected_features
+            if any(re.search(str(pattern), c, flags=re.IGNORECASE) for pattern in patterns)
+        ]
+
+    if not selected_features:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    def norm(value):
+        return str(value).strip().lower()
+
+    detail_frames = []
+    target_lookup = {norm(value): str(value) for value in target_values}
+
+    if counterpart_col is not None:
+        if counterpart_values is None:
+            counterpart_lookup = {
+                norm(value): str(value)
+                for value in df[counterpart_col].dropna().unique()
+            }
+        else:
+            counterpart_lookup = {
+                norm(value): str(value)
+                for value in counterpart_values
+            }
+    else:
+        counterpart_lookup = {None: None}
+
+    for target_key, target_label in target_lookup.items():
+        target_mask = df[target_col].astype(str).str.strip().str.lower().eq(target_key)
+        target_rows = df[target_mask].copy()
+
+        for counterpart_key, counterpart_label in counterpart_lookup.items():
+            if counterpart_col is not None:
+                subset = target_rows[
+                    target_rows[counterpart_col].astype(str).str.strip().str.lower()
+                    .eq(counterpart_key)
+                ].copy()
+            else:
+                subset = target_rows
+
+            if subset.empty:
+                continue
+
+            per_sample = run_sample_gradient_screening(
+                subset,
+                selected_features,
+                min_valid=min_valid,
+            )
+            if per_sample.empty:
+                continue
+
+            per_sample['target_column'] = target_col
+            per_sample['target_value'] = target_label
+            per_sample['counterpart_column'] = (
+                counterpart_col if counterpart_col is not None else np.nan
+            )
+            per_sample['counterpart_value'] = (
+                counterpart_label if counterpart_col is not None else np.nan
+            )
+            detail_frames.append(per_sample)
+
+    if not detail_frames:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    detail = pd.concat(detail_frames, ignore_index=True)
+    p_col = 'fdr_q_value' if use_fdr else 'spearman_p_value'
+    detail['p_value_for_direction'] = pd.to_numeric(detail[p_col], errors='coerce')
+    detail['is_significant'] = (
+        detail['p_value_for_direction'].notna()
+        & detail['p_value_for_direction'].lt(alpha)
+    )
+    detail['is_strong'] = detail['spearman_rho'].abs().ge(min_abs_rho)
+    detail['qualifies'] = detail['is_significant'] & detail['is_strong']
+
+    summary_rows = []
+    grouping_columns = [
+        'target_column',
+        'target_value',
+        'counterpart_column',
+        'counterpart_value',
+        'feature',
+    ]
+
+    for keys, group in detail.groupby(grouping_columns, dropna=False):
+        rho = pd.to_numeric(group['spearman_rho'], errors='coerce').dropna()
+        if rho.empty:
+            continue
+
+        n_positive = int((rho > 0).sum())
+        n_negative = int((rho < 0).sum())
+        n_samples = int(rho.size)
+        fraction_positive = n_positive / n_samples
+        fraction_negative = n_negative / n_samples
+        fraction_significant = float(group['is_significant'].mean())
+        fraction_strong = float(group['is_strong'].mean())
+
+        if fraction_positive >= majority_threshold:
+            majority_direction = 'increases_toward_medulla'
+        elif fraction_negative >= majority_threshold:
+            majority_direction = 'decreases_toward_medulla'
+        else:
+            majority_direction = 'mixed_or_discordant'
+
+        qualifies = (
+            fraction_significant >= majority_threshold
+            and fraction_strong >= majority_threshold
+            and majority_direction != 'mixed_or_discordant'
+        )
+
+        key_values = dict(zip(grouping_columns, keys))
+        summary_rows.append({
+            **key_values,
+            'n_samples': n_samples,
+            'mean_spearman_rho': float(rho.mean()),
+            'mean_absolute_spearman_rho': float(rho.abs().mean()),
+            'fraction_positive': fraction_positive,
+            'fraction_negative': fraction_negative,
+            'fraction_significant': fraction_significant,
+            'fraction_strong': fraction_strong,
+            'direction_concordance': max(fraction_positive, fraction_negative),
+            'majority_direction': majority_direction,
+            'qualifies': qualifies,
+            'chemical_tag': classify_chemical_feature(str(keys[-1])),
+        })
+
+    summary = pd.DataFrame(summary_rows)
+    if not summary.empty:
+        summary = summary.sort_values(
+            [
+                'target_column',
+                'target_value',
+                'counterpart_column',
+                'counterpart_value',
+                'mean_absolute_spearman_rho',
+            ],
+            ascending=[True, True, True, True, False],
+            na_position='last',
+        ).reset_index(drop=True)
+
+    deviating = detail[
+        ~detail['qualifies']
+        | (detail['monotonic_direction'] == 'no_monotonic_trend')
+    ].copy()
+
+    sort_columns = [
+        'target_column',
+        'target_value',
+        'counterpart_column',
+        'counterpart_value',
+        'feature',
+        'Sample_ID',
+    ]
+    detail = detail.sort_values(sort_columns, na_position='last').reset_index(drop=True)
+    deviating = deviating.sort_values(
+        sort_columns,
+        na_position='last',
+    ).reset_index(drop=True)
+
+    return summary, detail, deviating
+
+
+def _bh_fdr(values: np.ndarray) -> np.ndarray:
+    """Return Benjamini-Hochberg adjusted p-values in original order."""
+    values = np.asarray(values, dtype=float)
+    q = np.full(values.shape, np.nan, dtype=float)
+    valid = np.isfinite(values)
+    if not valid.any():
+        return q
+
+    valid_indices = np.flatnonzero(valid)
+    p = values[valid]
+    order = np.argsort(p)
+    ranked = p[order]
+    m = len(ranked)
+    adjusted = ranked * m / np.arange(1, m + 1)
+    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
+    adjusted = np.clip(adjusted, 0.0, 1.0)
+
+    q_valid = np.empty(m, dtype=float)
+    q_valid[order] = adjusted
+    q[valid_indices] = q_valid
+    return q
+
+
+def generic_ftu_trajectory_screen(
+    df: pd.DataFrame,
+    target_ftus: Union[str, List[str]],
+    *,
+    counterpart_ftus: Optional[Union[str, List[str]]] = None,
+    sample_filter: Optional[Union[str, List[str]]] = None,
+    metric_pattern: Optional[Union[str, List[str]]] = None,
+    feature_cols: Optional[List[str]] = None,
+    min_target_instances: int = 4,
+    min_counterpart_instances: int = 10,
+    min_cells_per_instance: int = 1,
+    alpha: float = 0.05,
+    min_abs_target_rho: float = 0.30,
+    min_abs_counterpart_rho: float = 0.30,
+    min_abs_delta_rho: float = 0.30,
+    stratify_by_sample: bool = True,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Screen physical FTU-instance medians for target-versus-general spatial trends.
+
+    When ``stratify_by_sample=True`` (default) and multiple biological samples are
+    present, spatial coordinates are NEVER pooled across samples. Instead, target
+    trajectories and counterpart contrasts are calculated within each sample
+    independently, then combined across replicates using sample-size-weighted
+    meta-statistics (Stouffer's meta-Z and weighted effect sizes) with replicate
+    concordance gating. Single-sample features (e.g. Redox) are preserved and
+    evaluated on their measured sample.
+
+    When ``stratify_by_sample=False``, FTU instances are pooled directly across
+    samples.
+
+    Returns ``(strong_distinct, trajectory_detail, profile, ftu_instance_df)``.
+    """
+    required = {'FTU', 'FTU instance', 'Sample_ID', 'spatial_cm_coordinate'}
+    missing = sorted(required.difference(df.columns))
+    if missing:
+        raise ValueError(f"Missing required FTU trajectory columns: {missing}")
+    if not 0 < alpha <= 1:
+        raise ValueError("alpha must be in (0, 1]")
+
+    def as_list(value):
+        return [value] if isinstance(value, str) else list(value)
+
+    target_ftus = as_list(target_ftus)
+    counterpart_ftus = (
+        as_list(counterpart_ftus) if counterpart_ftus is not None else None
+    )
+
+    clean_df = df[
+        df['FTU'].replace(r'^\s*$', np.nan, regex=True).notna()
+    ].copy()
+    if sample_filter is not None:
+        samples = as_list(sample_filter)
+        clean_df = clean_df[clean_df['Sample_ID'].isin(samples)].copy()
+    if clean_df.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    excluded = {
+        'ROI_Number', 'ROI_instance', 'Centroid_X', 'Centroid_Y', 'Area_px',
+        'Image_Width', 'Image_Height', 'pixel_size_um',
+        'lateral_disp_to_spine_px', 'lateral_disp_to_spine_um',
+        'Anatomical_Tier', 'distance_to_cortex_px', 'distance_to_cortex_um',
+        'spatial_cm_coordinate', 'FTU', 'FTU instance', 'Sample_ID',
+    }
+    if feature_cols is None:
+        feature_cols = [
+            c for c in clean_df.select_dtypes(include=[np.number]).columns
+            if c not in excluded
+        ]
+    else:
+        feature_cols = [c for c in feature_cols if c in clean_df.columns]
+
+    if metric_pattern is not None:
+        patterns = as_list(metric_pattern)
+        feature_cols = [
+            c for c in feature_cols
+            if any(re.search(str(pattern), c, flags=re.IGNORECASE) for pattern in patterns)
+        ]
+    if not feature_cols:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    group_keys = ['Sample_ID', 'FTU', 'FTU instance']
+    aggregate_cols = feature_cols + ['spatial_cm_coordinate']
+    ftu_instance_df = clean_df.groupby(
+        group_keys,
+        dropna=False,
+    )[aggregate_cols].median().reset_index()
+
+    instance_counts = (
+        clean_df.groupby(group_keys, dropna=False)
+        .size()
+        .rename('n_cells')
+        .reset_index()
+    )
+    ftu_instance_df = ftu_instance_df.merge(
+        instance_counts,
+        on=group_keys,
+        how='left',
+        validate='one_to_one',
+    )
+    ftu_instance_df = ftu_instance_df[
+        ftu_instance_df['n_cells'].ge(min_cells_per_instance)
+    ].copy()
+
+    all_records = []
+    for target_ftu in target_ftus:
+        target_mask = ftu_instance_df['FTU'].astype(str).eq(str(target_ftu))
+        if counterpart_ftus is None:
+            counterpart_mask = ~target_mask
+        else:
+            counterpart_mask = ftu_instance_df['FTU'].astype(
+                str
+            ).isin([str(v) for v in counterpart_ftus])
+
+        unique_samples = [
+            s for s in ftu_instance_df['Sample_ID'].dropna().unique()
+        ]
+        is_stratified = stratify_by_sample and len(unique_samples) > 1
+
+        records = []
+        if is_stratified:
+            for feature in feature_cols:
+                sample_stats = {}
+                for s_id in unique_samples:
+                    s_idx = ftu_instance_df['Sample_ID'].astype(str).eq(str(s_id))
+                    t_idx = s_idx & target_mask
+                    c_idx = s_idx & counterpart_mask
+
+                    target = ftu_instance_df.loc[t_idx, [
+                        'spatial_cm_coordinate', feature,
+                    ]].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+                    target_valid = np.isfinite(target).all(axis=1)
+                    target = target[target_valid]
+
+                    counterpart = ftu_instance_df.loc[c_idx, [
+                        'spatial_cm_coordinate', feature,
+                    ]].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+                    counterpart_valid = np.isfinite(counterpart).all(axis=1)
+                    counterpart = counterpart[counterpart_valid]
+
+                    n_target = len(target)
+                    n_counterpart = len(counterpart)
+                    if n_target < min_target_instances or n_counterpart < min_counterpart_instances:
+                        continue
+                    if np.std(target[:, 1]) < 1e-12 or np.std(counterpart[:, 1]) < 1e-12:
+                        continue
+
+                    rho_target, p_target = stats.spearmanr(target[:, 0], target[:, 1])
+                    rho_counterpart, p_counterpart = stats.spearmanr(
+                        counterpart[:, 0],
+                        counterpart[:, 1],
+                    )
+                    if not np.isfinite(rho_target) or not np.isfinite(rho_counterpart):
+                        continue
+
+                    z_target = np.arctanh(np.clip(rho_target, -0.9999, 0.9999))
+                    z_counterpart = np.arctanh(np.clip(rho_counterpart, -0.9999, 0.9999))
+                    se_diff = np.sqrt(
+                        1.0 / max(n_target - 3, 1)
+                        + 1.0 / max(n_counterpart - 3, 1)
+                    )
+                    z_diff = (z_target - z_counterpart) / se_diff
+                    p_diff = 2.0 * (1.0 - stats.norm.cdf(abs(z_diff)))
+
+                    sample_stats[s_id] = {
+                        'n_target': n_target,
+                        'n_counterpart': n_counterpart,
+                        'rho_target': float(rho_target),
+                        'p_target': float(p_target),
+                        'rho_counterpart': float(rho_counterpart),
+                        'p_counterpart': float(p_counterpart),
+                        'delta_rho': float(rho_target - rho_counterpart),
+                        'z_diff': float(z_diff),
+                        'p_diff': float(p_diff),
+                    }
+
+                if not sample_stats:
+                    continue
+
+                if len(sample_stats) >= 2:
+                    weights = [
+                        np.sqrt(max(v['n_target'] - 3, 1))
+                        for v in sample_stats.values()
+                    ]
+                    sum_w = sum(weights)
+                    rhos_t = [v['rho_target'] for v in sample_stats.values()]
+                    rhos_c = [v['rho_counterpart'] for v in sample_stats.values()]
+                    deltas = [v['delta_rho'] for v in sample_stats.values()]
+
+                    mean_rho_t = sum(w * r for w, r in zip(weights, rhos_t)) / sum_w
+                    mean_rho_c = sum(w * r for w, r in zip(weights, rhos_c)) / sum_w
+                    mean_delta = sum(w * d for w, d in zip(weights, deltas)) / sum_w
+
+                    z_t_meta = sum(
+                        w * stats.norm.ppf(1.0 - max(v['p_target'], 1e-15) / 2.0) * np.sign(v['rho_target'])
+                        for w, v in zip(weights, sample_stats.values())
+                    ) / np.sqrt(sum(w**2 for w in weights))
+                    p_t_meta = 2.0 * (1.0 - stats.norm.cdf(abs(z_t_meta)))
+
+                    z_c_meta = sum(
+                        w * stats.norm.ppf(1.0 - max(v['p_counterpart'], 1e-15) / 2.0) * np.sign(v['rho_counterpart'])
+                        for w, v in zip(weights, sample_stats.values())
+                    ) / np.sqrt(sum(w**2 for w in weights))
+                    p_c_meta = 2.0 * (1.0 - stats.norm.cdf(abs(z_c_meta)))
+
+                    z_diff_meta = sum(
+                        w * v['z_diff']
+                        for w, v in zip(weights, sample_stats.values())
+                    ) / np.sqrt(sum(w**2 for w in weights))
+                    p_diff_meta = 2.0 * (1.0 - stats.norm.cdf(abs(z_diff_meta)))
+
+                    is_concordant = all(r > 0 for r in rhos_t) or all(r < 0 for r in rhos_t)
+                    presence = 'replicated_across_samples'
+                else:
+                    s_id, v = next(iter(sample_stats.items()))
+                    mean_rho_t = v['rho_target']
+                    mean_rho_c = v['rho_counterpart']
+                    mean_delta = v['delta_rho']
+                    p_t_meta = v['p_target']
+                    p_c_meta = v['p_counterpart']
+                    z_diff_meta = v['z_diff']
+                    p_diff_meta = v['p_diff']
+                    is_concordant = True
+                    presence = f'{s_id}_only'
+
+                tot_n_target = sum(v['n_target'] for v in sample_stats.values())
+                tot_n_counterpart = sum(v['n_counterpart'] for v in sample_stats.values())
+
+                if mean_rho_t * mean_rho_c < 0:
+                    category = 'opposite_trend'
+                elif abs(mean_rho_t) > abs(mean_rho_c):
+                    category = 'target_enriched'
+                elif abs(mean_rho_c) > abs(mean_rho_t):
+                    category = 'counterpart_enriched'
+                else:
+                    category = 'shared_or_weak'
+
+                rec = {
+                    'target_ftu': target_ftu,
+                    'feature': feature,
+                    'n_target_instances': tot_n_target,
+                    'n_counterpart_instances': tot_n_counterpart,
+                    'rho_target': float(mean_rho_t),
+                    'p_target': float(p_t_meta),
+                    'rho_counterpart': float(mean_rho_c),
+                    'p_counterpart': float(p_c_meta),
+                    'delta_rho': float(mean_delta),
+                    'z_diff': float(z_diff_meta),
+                    'p_diff_specificity': float(p_diff_meta),
+                    'category': category,
+                    'is_concordant': is_concordant,
+                    'sample_presence': presence,
+                    'n_samples_evaluated': len(sample_stats),
+                }
+                for s_id, v in sample_stats.items():
+                    rec[f'rho_target_{s_id}'] = v['rho_target']
+                    rec[f'p_target_{s_id}'] = v['p_target']
+                    rec[f'delta_rho_{s_id}'] = v['delta_rho']
+                records.append(rec)
+        else:
+            for feature in feature_cols:
+                target = ftu_instance_df.loc[target_mask, [
+                    'spatial_cm_coordinate', feature,
+                ]].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+                target_valid = np.isfinite(target).all(axis=1)
+                target = target[target_valid]
+
+                counterpart = ftu_instance_df.loc[counterpart_mask, [
+                    'spatial_cm_coordinate', feature,
+                ]].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+                counterpart_valid = np.isfinite(counterpart).all(axis=1)
+                counterpart = counterpart[counterpart_valid]
+
+                n_target = len(target)
+                n_counterpart = len(counterpart)
+                if n_target < min_target_instances or n_counterpart < min_counterpart_instances:
+                    continue
+                if np.std(target[:, 1]) < 1e-12 or np.std(counterpart[:, 1]) < 1e-12:
+                    continue
+
+                rho_target, p_target = stats.spearmanr(target[:, 0], target[:, 1])
+                rho_counterpart, p_counterpart = stats.spearmanr(
+                    counterpart[:, 0],
+                    counterpart[:, 1],
+                )
+                if not np.isfinite(rho_target) or not np.isfinite(rho_counterpart):
+                    continue
+
+                z_target = np.arctanh(np.clip(rho_target, -0.9999, 0.9999))
+                z_counterpart = np.arctanh(np.clip(rho_counterpart, -0.9999, 0.9999))
+                se_diff = np.sqrt(
+                    1.0 / max(n_target - 3, 1)
+                    + 1.0 / max(n_counterpart - 3, 1)
+                )
+                z_diff = (z_target - z_counterpart) / se_diff
+                p_diff = 2.0 * (1.0 - stats.norm.cdf(abs(z_diff)))
+
+                delta_rho = rho_target - rho_counterpart
+                if rho_target * rho_counterpart < 0:
+                    category = 'opposite_trend'
+                elif abs(rho_target) > abs(rho_counterpart):
+                    category = 'target_enriched'
+                elif abs(rho_counterpart) > abs(rho_target):
+                    category = 'counterpart_enriched'
+                else:
+                    category = 'shared_or_weak'
+
+                records.append({
+                    'target_ftu': target_ftu,
+                    'feature': feature,
+                    'n_target_instances': n_target,
+                    'n_counterpart_instances': n_counterpart,
+                    'rho_target': float(rho_target),
+                    'p_target': float(p_target),
+                    'rho_counterpart': float(rho_counterpart),
+                    'p_counterpart': float(p_counterpart),
+                    'delta_rho': float(delta_rho),
+                    'z_diff': float(z_diff),
+                    'p_diff_specificity': float(p_diff),
+                    'category': category,
+                })
+
+        if not records:
+            continue
+
+        detail = pd.DataFrame(records)
+        detail['q_fdr_target'] = _bh_fdr(
+            detail['p_target'].to_numpy(dtype=float)
+        )
+        detail['q_fdr_counterpart'] = _bh_fdr(
+            detail['p_counterpart'].to_numpy(dtype=float)
+        )
+        detail['q_fdr_specificity'] = _bh_fdr(
+            detail['p_diff_specificity'].to_numpy(dtype=float)
+        )
+        detail['target_is_significant'] = (
+            detail['q_fdr_target'].lt(alpha)
+        )
+        detail['counterpart_is_significant'] = (
+            detail['q_fdr_counterpart'].lt(alpha)
+        )
+        detail['specificity_is_significant'] = (
+            detail['q_fdr_specificity'].lt(alpha)
+        )
+        detail['target_is_strong'] = (
+            detail['rho_target'].abs().ge(min_abs_target_rho)
+        )
+        detail['counterpart_is_strong'] = (
+            detail['rho_counterpart'].abs().ge(min_abs_counterpart_rho)
+        )
+        detail['delta_is_strong'] = (
+            detail['delta_rho'].abs().ge(min_abs_delta_rho)
+        )
+        detail['strong_distinct'] = (
+            detail['target_is_significant']
+            & detail['specificity_is_significant']
+            & detail['target_is_strong']
+            & detail['delta_is_strong']
+        )
+        if 'is_concordant' in detail.columns:
+            detail['strong_distinct'] &= detail['is_concordant']
+        all_records.append(detail)
+
+    if not all_records:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), ftu_instance_df
+
+    trajectory_detail = pd.concat(all_records, ignore_index=True)
+    strong_distinct = trajectory_detail[
+        trajectory_detail['strong_distinct']
+    ].sort_values(
+        ['target_ftu', 'q_fdr_specificity', 'q_fdr_target'],
+        ascending=[True, True, True],
+    ).reset_index(drop=True)
+
+    profile = trajectory_detail.groupby(
+        ['target_ftu', 'category'],
+        dropna=False,
+    ).size().rename('n_features').reset_index()
+    profile['n_strong_distinct'] = profile.apply(
+        lambda row: int(
+            (
+                (trajectory_detail['target_ftu'] == row['target_ftu'])
+                & (trajectory_detail['category'] == row['category'])
+                & trajectory_detail['strong_distinct']
+            ).sum()
+        ),
+        axis=1,
+    )
+    profile = profile.sort_values(
+        ['target_ftu', 'n_features'],
+        ascending=[True, False],
+    ).reset_index(drop=True)
+
+    return strong_distinct, trajectory_detail, profile, ftu_instance_df
+
+
+def plot_ftu_target_vs_general(
+    ftu_instance_df: pd.DataFrame,
+    target_ftu: str,
+    feature: str,
+    *,
+    counterpart_ftus: Optional[Union[str, List[str]]] = None,
+    ax=None,
+):
+    """Plot pooled FTU-instance medians for a target FTU versus general trend."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 5))
+
+    target_mask = ftu_instance_df['FTU'].astype(str).eq(str(target_ftu))
+    if counterpart_ftus is None:
+        counterpart_mask = ~target_mask
+        general_label = 'General/other FTUs'
+    else:
+        counterparts = (
+            [counterpart_ftus]
+            if isinstance(counterpart_ftus, str)
+            else list(counterpart_ftus)
+        )
+        counterpart_mask = ftu_instance_df['FTU'].astype(str).isin(
+            [str(v) for v in counterparts]
+        )
+        general_label = 'Selected counterpart FTUs'
+
+    groups = [
+        (target_mask, str(target_ftu), '#d62728'),
+        (counterpart_mask, general_label, '#4c78a8'),
+    ]
+    for mask, label, color in groups:
+        sub = ftu_instance_df.loc[
+            mask,
+            ['spatial_cm_coordinate', feature, 'Sample_ID'],
+        ].apply(pd.to_numeric, errors='coerce')
+        sub = sub[
+            sub['spatial_cm_coordinate'].notna()
+            & sub[feature].notna()
+        ]
+        if sub.empty:
+            continue
+
+        ax.scatter(
+            sub['spatial_cm_coordinate'],
+            sub[feature],
+            s=24,
+            alpha=0.55,
+            color=color,
+            label=label,
+            edgecolor='white',
+            linewidth=0.3,
+        )
+        if len(sub) >= 2:
+            order = np.argsort(sub['spatial_cm_coordinate'])
+            x = sub['spatial_cm_coordinate'].to_numpy()[order]
+            y = sub[feature].to_numpy()[order]
+            if len(np.unique(x)) >= 2:
+                coefficients = np.polyfit(x, y, 1)
+                grid = np.linspace(x.min(), x.max(), 100)
+                ax.plot(
+                    grid,
+                    np.polyval(coefficients, grid),
+                    color=color,
+                    linewidth=2.2,
+                )
+
+    ax.set_xlabel('Observed spatial CM coordinate')
+    ax.set_ylabel(feature)
+    ax.set_title(f'{feature}: {target_ftu} vs general FTU trend')
+    ax.legend(frameon=False)
+    ax.text(
+        0.02,
+        0.02,
+        'Pooled observed FTU-instance medians; not kidney-level inference',
+        transform=ax.transAxes,
+        fontsize=8,
+        color='#555555',
+    )
+    return ax
+
+
+def screen_ftu_trajectory(
+    df: pd.DataFrame,
+    target: str = "Glom",
+    sample_filter: Optional[Union[str, List[str]]] = None,
+    include_counterparts: bool = False,
+    counterpart_ftus: Optional[Union[str, List[str]]] = None,
+    match_counterparts: str = "coordinate_bounds",
+    tier_col: str = "Anatomical_Tier",
+    min_instances: int = 4,
+    coord_col: str = "spatial_cm_coordinate",
+    return_per_sample: bool = False,
+) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]]:
+    """
+    Universal FTU Spatial Trajectory Engine.
+
+    Handles both:
+      1. Assay 1 (AF FTU Masks / ROIs): pre-segmented ROIs (identified by 'Label').
+      2. Assay 2 (CODEX Single Cells / FTU Instances): segmented single cells
+         (automatically aggregated to FTU-instance medians).
+
+    Supports:
+      - Single-sample evaluation: pass sample_filter='S21-K21_198_3' to screen a single
+        replicate (preserving single-sample features like Redox).
+      - Multi-sample concordance: pass sample_filter=None to evaluate all samples
+        independently (without coordinate pooling), computing replicate direction
+        concordance, per-sample BH-FDR adjustments, and sample-weighted meta-statistics (Stouffer's meta-Z).
+      - Optional counterpart contrast: include_counterparts=False by default to keep
+        focus strictly on the target FTU trajectory.
+      - match_counterparts: 'coordinate_bounds' (default, matches target continuous depth interval),
+        'tier' (matches target anatomical tiers), 'both' (intersection), or 'none' (whole tissue).
+      - Tracks observation counts for both instances/segments and constituent single cells.
+      - return_per_sample: if True, returns a tuple of (concordance_df, per_sample_dfs_dict).
+
+    Returns
+    -------
+    pd.DataFrame or (pd.DataFrame, Dict[str, pd.DataFrame])
+        Ranked trajectory results with effect sizes, p-values, BH-FDR q-values,
+        sample size counts, and per-sample evaluations.
+    """
+    # 1. Detect assay type: Single-cell CODEX vs Pre-segmented AF ROIs
+    has_instance = 'FTU instance' in df.columns and 'FTU' in df.columns
+    target_col = 'FTU' if has_instance else 'Label'
+
+    if target_col not in df.columns:
+        raise ValueError(f"DataFrame must contain '{target_col}' column.")
+    if coord_col not in df.columns:
+        raise ValueError(f"DataFrame must contain '{coord_col}' column.")
+
+    clean_df = df[df[target_col].replace(r'^\s*$', np.nan, regex=True).notna()].copy()
+    if sample_filter is not None:
+        samples = [sample_filter] if isinstance(sample_filter, str) else list(sample_filter)
+        clean_df = clean_df[clean_df['Sample_ID'].isin(samples)].copy()
+
+    if clean_df.empty:
+        return pd.DataFrame()
+
+    group_keys = (
+        ['Sample_ID', target_col, 'FTU instance']
+        if has_instance
+        else ['Sample_ID', target_col]
+    )
+    cols_to_exclude = [
+        'ROI_Number', 'ROI_instance', 'Centroid_X', 'Centroid_Y', 'Area_px',
+        'Image_Width', 'Image_Height', 'pixel_size_um',
+        'lateral_disp_to_spine_px', 'lateral_disp_to_spine_um',
+        'Anatomical_Tier', 'distance_to_cortex_px', 'distance_to_cortex_um',
+        coord_col
+    ] + group_keys
+
+    feature_cols = [
+        c for c in clean_df.select_dtypes(include=[np.number]).columns
+        if c not in cols_to_exclude
+    ]
+
+    # Aggregate single cells to FTU instances if Assay 2
+    if has_instance:
+        cols_to_agg = feature_cols + [coord_col]
+        inst_df = clean_df.groupby(group_keys)[cols_to_agg].median().reset_index()
+        cell_counts = clean_df.groupby(group_keys).size().rename('n_cells').reset_index()
+        inst_df = pd.merge(inst_df, cell_counts, on=group_keys, how='left')
+        if tier_col in clean_df.columns:
+            tier_agg = clean_df.groupby(group_keys)[tier_col].agg(
+                lambda s: s.mode()[0] if not s.empty else s.iloc[0]
+            ).reset_index()
+            inst_df[tier_col] = tier_agg[tier_col]
+    else:
+        inst_df = clean_df.copy()
+        inst_df['n_cells'] = 1
+
+    unique_samples = [s for s in inst_df['Sample_ID'].dropna().unique()]
+
+    # Helper for counterpart spatial domain matching
+    mode_norm = str(match_counterparts).lower().strip() if match_counterparts else "none"
+
+    # -------------------------------------------------------------------------
+    # CASE 1: Single Sample Inspection
+    # -------------------------------------------------------------------------
+    if len(unique_samples) == 1:
+        s_id = unique_samples[0]
+        s_df = inst_df
+        t_mask = s_df[target_col].astype(str).eq(str(target))
+        if counterpart_ftus is None:
+            c_base_mask = ~t_mask
+        else:
+            c_parts = [counterpart_ftus] if isinstance(counterpart_ftus, str) else list(counterpart_ftus)
+            c_base_mask = s_df[target_col].astype(str).isin([str(v) for v in c_parts])
+
+        t_coords_all = np.asarray(s_df.loc[t_mask, coord_col], dtype=np.float64)
+        valid_t = np.isfinite(t_coords_all)
+        if valid_t.sum() > 0:
+            t_min = float(np.min(t_coords_all[valid_t]))
+            t_max = float(np.max(t_coords_all[valid_t]))
+        else:
+            t_min, t_max = -np.inf, np.inf
+
+        if mode_norm in ("coordinate_bounds", "coords", "coord", "both") and np.isfinite(t_min) and np.isfinite(t_max):
+            c_bounds_filter = (s_df[coord_col] >= t_min) & (s_df[coord_col] <= t_max)
+        else:
+            c_bounds_filter = pd.Series(True, index=s_df.index)
+
+        if mode_norm in ("tier", "tiers", "anatomical_tier", "both") and tier_col in s_df.columns:
+            t_tiers = s_df.loc[t_mask, tier_col].dropna().unique()
+            c_tier_filter = s_df[tier_col].isin(t_tiers)
+        else:
+            c_tier_filter = pd.Series(True, index=s_df.index)
+
+        c_mask = c_base_mask & c_bounds_filter & c_tier_filter
+
+        records = []
+        for feat in feature_cols:
+            x_t = np.asarray(s_df.loc[t_mask, coord_col], dtype=np.float64)
+            y_t = np.asarray(s_df.loc[t_mask, feat], dtype=np.float64)
+            m_t = np.isfinite(x_t) & np.isfinite(y_t)
+            n_t = int(m_t.sum())
+
+            if n_t < min_instances or np.std(y_t[m_t]) < 1e-12:
+                continue
+
+            r, p = stats.spearmanr(x_t[m_t], y_t[m_t])
+            if not np.isfinite(r):
+                continue
+
+            t_sub_idx = s_df[t_mask].index[m_t]
+            n_t_cells = int(s_df.loc[t_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_t
+
+            rec = {
+                'feature': feat,
+                'Sample_ID': s_id,
+                'target': str(target),
+                'n_target_instances': n_t,
+                'n_target_cells': n_t_cells,
+                'n_instances': n_t,
+                'spearman_rho': float(r),
+                'p_value': float(p),
+                'direction': (
+                    'increases_toward_medulla'
+                    if r > 0
+                    else 'decreases_toward_medulla'
+                ),
+            }
+
+            if include_counterparts:
+                x_c = np.asarray(s_df.loc[c_mask, coord_col], dtype=np.float64)
+                y_c = np.asarray(s_df.loc[c_mask, feat], dtype=np.float64)
+                m_c = np.isfinite(x_c) & np.isfinite(y_c)
+                n_c = int(m_c.sum())
+                if n_c >= min_instances and np.std(y_c[m_c]) >= 1e-12:
+                    r_c, p_c = stats.spearmanr(x_c[m_c], y_c[m_c])
+                    z_t = np.arctanh(np.clip(r, -0.9999, 0.9999))
+                    z_c = np.arctanh(np.clip(r_c, -0.9999, 0.9999))
+                    se = np.sqrt(1.0 / max(n_t - 3, 1) + 1.0 / max(n_c - 3, 1))
+                    z_diff = (z_t - z_c) / se
+                    p_diff = 2.0 * (1.0 - stats.norm.cdf(abs(z_diff)))
+
+                    # Non-parametric Cliff's delta between target and counterpart abundance
+                    u_stat, _ = stats.mannwhitneyu(y_t[m_t], y_c[m_c], alternative='two-sided')
+                    cliffs_d = (2.0 * u_stat) / (n_t * n_c) - 1.0
+
+                    c_sub_idx = s_df[c_mask].index[m_c]
+                    n_c_cells = int(s_df.loc[c_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_c
+
+                    rec['n_counterpart_instances'] = n_c
+                    rec['n_counterpart_cells'] = n_c_cells
+                    rec['counterpart_spatial_mode'] = match_counterparts
+                    rec['rho_counterpart'] = float(r_c)
+                    rec['pval_counterpart'] = float(p_c)
+                    rec['delta_rho'] = float(r - r_c)
+                    rec['z_diff'] = float(z_diff)
+                    rec['cliffs_delta_abundance'] = float(cliffs_d)
+                    rec['p_specificity'] = float(p_diff)
+
+            records.append(rec)
+
+        res_df = pd.DataFrame(records)
+        if not res_df.empty:
+            res_df['q_fdr_bh'] = _bh_fdr(res_df['p_value'].to_numpy(dtype=float))
+            if include_counterparts and 'p_specificity' in res_df.columns:
+                res_df['q_fdr_specificity'] = _bh_fdr(res_df['p_specificity'].to_numpy(dtype=float))
+            res_df = res_df.sort_values(by='p_value', ascending=True).reset_index(drop=True)
+            if return_per_sample:
+                return res_df, {s_id: res_df}
+            return res_df
+        if return_per_sample:
+            return res_df, {s_id: res_df}
+        return res_df
+
+    # -------------------------------------------------------------------------
+    # CASE 2: Multi-Sample Evaluation with Concordance & Meta-Analysis
+    # -------------------------------------------------------------------------
+    sample_stats = {}
+    for s_id in unique_samples:
+        s_df = inst_df[inst_df['Sample_ID'] == s_id]
+        t_mask = s_df[target_col].astype(str).eq(str(target))
+        if counterpart_ftus is None:
+            c_base_mask = ~t_mask
+        else:
+            c_parts = [counterpart_ftus] if isinstance(counterpart_ftus, str) else list(counterpart_ftus)
+            c_base_mask = s_df[target_col].astype(str).isin([str(v) for v in c_parts])
+
+        t_coords_all = np.asarray(s_df.loc[t_mask, coord_col], dtype=np.float64)
+        valid_t = np.isfinite(t_coords_all)
+        if valid_t.sum() > 0:
+            t_min = float(np.min(t_coords_all[valid_t]))
+            t_max = float(np.max(t_coords_all[valid_t]))
+        else:
+            t_min, t_max = -np.inf, np.inf
+
+        if mode_norm in ("coordinate_bounds", "coords", "coord", "both") and np.isfinite(t_min) and np.isfinite(t_max):
+            c_bounds_filter = (s_df[coord_col] >= t_min) & (s_df[coord_col] <= t_max)
+        else:
+            c_bounds_filter = pd.Series(True, index=s_df.index)
+
+        if mode_norm in ("tier", "tiers", "anatomical_tier", "both") and tier_col in s_df.columns:
+            t_tiers = s_df.loc[t_mask, tier_col].dropna().unique()
+            c_tier_filter = s_df[tier_col].isin(t_tiers)
+        else:
+            c_tier_filter = pd.Series(True, index=s_df.index)
+
+        c_mask = c_base_mask & c_bounds_filter & c_tier_filter
+
+        s_records = {}
+        for feat in feature_cols:
+            x_t = np.asarray(s_df.loc[t_mask, coord_col], dtype=np.float64)
+            y_t = np.asarray(s_df.loc[t_mask, feat], dtype=np.float64)
+            m_t = np.isfinite(x_t) & np.isfinite(y_t)
+            n_t = int(m_t.sum())
+
+            if n_t < min_instances or np.std(y_t[m_t]) < 1e-12:
+                continue
+
+            r, p = stats.spearmanr(x_t[m_t], y_t[m_t])
+            if not np.isfinite(r):
+                continue
+
+            t_sub_idx = s_df[t_mask].index[m_t]
+            n_t_cells = int(s_df.loc[t_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_t
+
+            s_entry = {
+                'n': n_t,
+                'n_cells': n_t_cells,
+                'rho': float(r),
+                'pval': float(p),
+            }
+
+            if include_counterparts:
+                x_c = np.asarray(s_df.loc[c_mask, coord_col], dtype=np.float64)
+                y_c = np.asarray(s_df.loc[c_mask, feat], dtype=np.float64)
+                m_c = np.isfinite(x_c) & np.isfinite(y_c)
+                n_c = int(m_c.sum())
+                if n_c >= min_instances and np.std(y_c[m_c]) >= 1e-12:
+                    r_c, p_c = stats.spearmanr(x_c[m_c], y_c[m_c])
+                    z_t = np.arctanh(np.clip(r, -0.9999, 0.9999))
+                    z_c = np.arctanh(np.clip(r_c, -0.9999, 0.9999))
+                    se = np.sqrt(1.0 / max(n_t - 3, 1) + 1.0 / max(n_c - 3, 1))
+                    z_diff = (z_t - z_c) / se
+                    p_diff = 2.0 * (1.0 - stats.norm.cdf(abs(z_diff)))
+
+                    # Non-parametric Cliff's delta between target and counterpart abundance
+                    u_stat, _ = stats.mannwhitneyu(y_t[m_t], y_c[m_c], alternative='two-sided')
+                    cliffs_d = (2.0 * u_stat) / (n_t * n_c) - 1.0
+
+                    c_sub_idx = s_df[c_mask].index[m_c]
+                    n_c_cells = int(s_df.loc[c_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_c
+
+                    s_entry['n_c'] = n_c
+                    s_entry['n_c_cells'] = n_c_cells
+                    s_entry['rho_c'] = float(r_c)
+                    s_entry['pval_c'] = float(p_c)
+                    s_entry['delta_rho'] = float(r - r_c)
+                    s_entry['z_diff'] = float(z_diff)
+                    s_entry['p_diff'] = float(p_diff)
+                    s_entry['cliffs_d'] = float(cliffs_d)
+
+            s_records[feat] = s_entry
+
+        # Compute per-sample FDR adjustment across tested features within sample
+        feats_s = list(s_records.keys())
+        pvals_s = [s_records[f]['pval'] for f in feats_s]
+        if pvals_s:
+            qvals_s = _bh_fdr(np.asarray(pvals_s, dtype=float))
+            for f, q in zip(feats_s, qvals_s):
+                s_records[f]['qval'] = float(q)
+                s_records[f]['direction'] = (
+                    'increases_toward_medulla'
+                    if s_records[f]['rho'] > 0
+                    else 'decreases_toward_medulla'
+                )
+
+        sample_stats[s_id] = s_records
+
+    all_feats = sorted(set().union(*(s.keys() for s in sample_stats.values())))
+    combined_records = []
+
+    for feat in all_feats:
+        entries = {
+            s: sample_stats[s][feat]
+            for s in unique_samples
+            if feat in sample_stats[s]
+        }
+
+        if len(entries) >= 2:
+            rhos = [e['rho'] for e in entries.values()]
+            weights = [np.sqrt(max(e['n'] - 3, 1)) for e in entries.values()]
+            sum_w = sum(weights)
+            mean_rho = sum(w * r for w, r in zip(weights, rhos)) / sum_w
+            is_concordant = all(r > 0 for r in rhos) or all(r < 0 for r in rhos)
+
+            # Stouffer sample-weighted meta-Z
+            z_meta = sum(
+                w * stats.norm.ppf(1.0 - max(e['pval'], 1e-15) / 2.0) * np.sign(e['rho'])
+                for w, e in zip(weights, entries.values())
+            ) / np.sqrt(sum(w**2 for w in weights))
+            meta_p = 2.0 * (1.0 - stats.norm.cdf(abs(z_meta)))
+            presence = 'both_samples' if len(entries) == len(unique_samples) else 'partial_samples'
+        else:
+            s_single, e = next(iter(entries.items()))
+            mean_rho = e['rho']
+            meta_p = e['pval']
+            is_concordant = True
+            presence = f'{s_single}_only'
+
+        n_t_inst = sum(entries[s]['n'] for s in entries)
+        n_t_cell = sum(entries[s].get('n_cells', entries[s]['n']) for s in entries)
+        rec = {
+            'feature': feat,
+            'target': str(target),
+            'n_target_instances': n_t_inst,
+            'n_target_cells': n_t_cell,
+            'total_target_instances': n_t_inst,
+            'total_target_cells': n_t_cell,
+            'mean_rho': mean_rho,
+            'abs_mean_rho': abs(mean_rho),
+            'direction': (
+                'increases_toward_medulla'
+                if mean_rho > 0
+                else 'decreases_toward_medulla'
+            ),
+            'is_concordant': is_concordant,
+            'meta_p_value': meta_p,
+            'sample_presence': presence,
+            'n_samples_evaluated': len(entries),
+        }
+
+        for s_id in unique_samples:
+            if s_id in entries:
+                rec[f'rho_{s_id}'] = entries[s_id]['rho']
+                rec[f'pval_{s_id}'] = entries[s_id]['pval']
+                rec[f'qval_{s_id}'] = entries[s_id].get('qval', np.nan)
+                rec[f'n_target_{s_id}'] = entries[s_id]['n']
+                rec[f'n_target_cells_{s_id}'] = entries[s_id].get('n_cells', entries[s_id]['n'])
+                rec[f'n_{s_id}'] = entries[s_id]['n']
+                rec[f'direction_{s_id}'] = entries[s_id].get('direction', '')
+                if include_counterparts:
+                    rec[f'rho_cp_{s_id}'] = entries[s_id].get('rho_c', np.nan)
+                    rec[f'pval_cp_{s_id}'] = entries[s_id].get('pval_c', np.nan)
+                    rec[f'delta_rho_{s_id}'] = entries[s_id].get('delta_rho', np.nan)
+                    rec[f'z_diff_{s_id}'] = entries[s_id].get('z_diff', np.nan)
+                    rec[f'cliffs_d_{s_id}'] = entries[s_id].get('cliffs_d', np.nan)
+                    rec[f'n_cp_{s_id}'] = entries[s_id].get('n_c', 0)
+                    rec[f'n_cp_cells_{s_id}'] = entries[s_id].get('n_c_cells', 0)
+            else:
+                rec[f'rho_{s_id}'] = np.nan
+                rec[f'pval_{s_id}'] = np.nan
+                rec[f'qval_{s_id}'] = np.nan
+                rec[f'n_target_{s_id}'] = 0
+                rec[f'n_target_cells_{s_id}'] = 0
+                rec[f'n_{s_id}'] = 0
+                rec[f'direction_{s_id}'] = 'not_measured'
+                if include_counterparts:
+                    rec[f'rho_cp_{s_id}'] = np.nan
+                    rec[f'pval_cp_{s_id}'] = np.nan
+                    rec[f'delta_rho_{s_id}'] = np.nan
+                    rec[f'z_diff_{s_id}'] = np.nan
+                    rec[f'cliffs_d_{s_id}'] = np.nan
+                    rec[f'n_cp_{s_id}'] = 0
+                    rec[f'n_cp_cells_{s_id}'] = 0
+
+        if include_counterparts:
+            # Meta-combine specificity if available
+            c_entries = [e for e in entries.values() if 'z_diff' in e]
+            if len(c_entries) >= 2:
+                c_weights = [np.sqrt(max(e['n'] - 3, 1)) for e in c_entries]
+                c_sum_w = sum(c_weights)
+                mean_delta = sum(w * e['delta_rho'] for w, e in zip(c_weights, c_entries)) / c_sum_w
+                median_delta = float(np.median([e['delta_rho'] for e in c_entries]))
+                cp_mean = sum(w * e['rho_c'] for w, e in zip(c_weights, c_entries)) / c_sum_w
+                cp_median = float(np.median([e['rho_c'] for e in c_entries]))
+                median_cliff = float(np.median([e['cliffs_d'] for e in c_entries]))
+                z_spec_meta = sum(w * e['z_diff'] for w, e in zip(c_weights, c_entries)) / np.sqrt(sum(w**2 for w in c_weights))
+                p_spec_meta = 2.0 * (1.0 - stats.norm.cdf(abs(z_spec_meta)))
+                n_cp_inst = sum(entries[s].get('n_c', 0) for s in entries if 'n_c' in entries[s])
+                n_cp_cell = sum(entries[s].get('n_c_cells', 0) for s in entries if 'n_c_cells' in entries[s])
+                rec['n_counterpart_instances'] = n_cp_inst
+                rec['n_counterpart_cells'] = n_cp_cell
+                rec['total_cp_instances'] = n_cp_inst
+                rec['total_cp_cells'] = n_cp_cell
+                rec['counterpart_spatial_mode'] = match_counterparts
+                rec['cp_mean_rho'] = float(cp_mean)
+                rec['cp_median_rho'] = float(cp_median)
+                rec['median_delta_rho'] = float(median_delta)
+                rec['mean_delta_rho'] = float(mean_delta)
+                rec['median_cliffs_delta'] = float(median_cliff)
+                rec['meta_z_specificity'] = float(z_spec_meta)
+                rec['meta_p_specificity'] = p_spec_meta
+            elif len(c_entries) == 1:
+                e = c_entries[0]
+                n_cp_inst = e.get('n_c', 0)
+                n_cp_cell = e.get('n_c_cells', 0)
+                rec['n_counterpart_instances'] = n_cp_inst
+                rec['n_counterpart_cells'] = n_cp_cell
+                rec['total_cp_instances'] = n_cp_inst
+                rec['total_cp_cells'] = n_cp_cell
+                rec['counterpart_spatial_mode'] = match_counterparts
+                rec['cp_mean_rho'] = float(e['rho_c'])
+                rec['cp_median_rho'] = float(e['rho_c'])
+                rec['median_delta_rho'] = float(e['delta_rho'])
+                rec['mean_delta_rho'] = float(e['delta_rho'])
+                rec['median_cliffs_delta'] = float(e['cliffs_d'])
+                rec['meta_z_specificity'] = float(e['z_diff'])
+                rec['meta_p_specificity'] = float(e['p_diff'])
+
+        combined_records.append(rec)
+
+    comb_df = pd.DataFrame(combined_records)
+    if not comb_df.empty:
+        comb_df['meta_q_fdr_bh'] = _bh_fdr(comb_df['meta_p_value'].to_numpy(dtype=float))
+        if include_counterparts and 'meta_p_specificity' in comb_df.columns:
+            comb_df['meta_q_fdr_specificity'] = _bh_fdr(comb_df['meta_p_specificity'].to_numpy(dtype=float))
+        comb_df = comb_df.sort_values(by='meta_p_value', ascending=True).reset_index(drop=True)
+
+    if return_per_sample:
+        per_sample_dfs = {}
+        for s_id in unique_samples:
+            s_rows = []
+            for feat, e in sample_stats.get(s_id, {}).items():
+                row = {
+                    'feature': feat,
+                    'target': str(target),
+                    'Sample_ID': s_id,
+                    'n_target_instances': e['n'],
+                    'n_target_cells': e.get('n_cells', e['n']),
+                    'n_instances': e['n'],
+                    'spearman_rho': e['rho'],
+                    'p_value': e['pval'],
+                    'q_fdr_bh': e.get('qval', np.nan),
+                    'direction': e.get('direction', 'increases_toward_medulla' if e['rho'] > 0 else 'decreases_toward_medulla'),
+                }
+                if include_counterparts and 'p_diff' in e:
+                    row['n_counterpart_instances'] = e.get('n_c', np.nan)
+                    row['n_counterpart_cells'] = e.get('n_c_cells', np.nan)
+                    row['counterpart_spatial_mode'] = match_counterparts
+                    row['rho_counterpart'] = e.get('rho_c', np.nan)
+                    row['pval_counterpart'] = e.get('pval_c', np.nan)
+                    row['delta_rho'] = e.get('delta_rho', np.nan)
+                    row['z_diff'] = e.get('z_diff', np.nan)
+                    row['cliffs_delta_abundance'] = e.get('cliffs_d', np.nan)
+                    row['p_specificity'] = e.get('p_diff', np.nan)
+                s_rows.append(row)
+            s_tbl = pd.DataFrame(s_rows)
+            if not s_tbl.empty:
+                s_tbl = s_tbl.sort_values(by='p_value', ascending=True).reset_index(drop=True)
+            per_sample_dfs[s_id] = s_tbl
+        return comb_df, per_sample_dfs
+
+    return comb_df
 
 
 # ==============================================================================
@@ -869,7 +2213,7 @@ def plot_1d_continuous_profiles(df: pd.DataFrame, features: List[str], gradient_
         # Plot points and smooth curves per sample
         for s_id in df['Sample_ID'].unique() if 'Sample_ID' in df.columns else ['Sample']:
             sub = df[df['Sample_ID'] == s_id] if 'Sample_ID' in df.columns else df
-            cx = sub['Spatial_CM_Coordinate'].values
+            cx = sub['spatial_cm_coordinate'].values
             cy = sub[feat].values
             valid = np.isfinite(cx) & np.isfinite(cy)
             if valid.sum() < 20:
@@ -915,19 +2259,35 @@ def plot_1d_continuous_profiles(df: pd.DataFrame, features: List[str], gradient_
 
 def plot_gradient_heatmap(df: pd.DataFrame, gradient_df: pd.DataFrame, output_dir: Path, n_bins: int = 50):
     """
-    Plots a clustered heatmap of the top 30 gradient features across 50 spatial depth bins.
+    Plots the strongest per-sample monotonic features across CM depth bins.
     """
-    # Select top 15 medulla and top 15 cortex features based on continuous spatial coordinate
-    top_med = gradient_df[gradient_df['spearman_rho_spatial'] > 0].sort_values(by='spearman_rho_spatial', ascending=False).head(15)['feature'].tolist()
-    top_cor = gradient_df[gradient_df['spearman_rho_spatial'] < 0].sort_values(by='spearman_rho_spatial', ascending=True).head(15)['feature'].tolist()
+    if gradient_df.empty:
+        print("Skipping heatmap: no valid monotonic-gradient results.")
+        return
+
+    rho_col = 'mean_spearman_rho'
+    top_med = (
+        gradient_df[gradient_df[rho_col] > 0]
+        .sort_values(by=rho_col, ascending=False)
+        .head(15)['feature'].tolist()
+    )
+    top_cor = (
+        gradient_df[gradient_df[rho_col] < 0]
+        .sort_values(by=rho_col, ascending=True)
+        .head(15)['feature'].tolist()
+    )
     all_top = top_med + top_cor
+    all_top = list(dict.fromkeys(feature for feature in all_top if feature in df.columns))
+    if not all_top:
+        print("Skipping heatmap: no ranked features are present in projected data.")
+        return
 
     # Bin the spatial coordinate [0.0, 1.0] into n_bins intervals
     bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
-    df_clean = df[df['Spatial_CM_Coordinate'].notna()].copy()
-    df_clean['Depth_Bin'] = pd.cut(df_clean['Spatial_CM_Coordinate'], bins=bin_edges, labels=False, include_lowest=True)
+    df_clean = df[df['spatial_cm_coordinate'].notna()].copy()
+    df_clean['Depth_Bin'] = pd.cut(df_clean['spatial_cm_coordinate'], bins=bin_edges, labels=False, include_lowest=True)
 
-    binned_means = df_clean.groupby('Depth_Bin')[all_top].mean().T
+    binned_means = df_clean.groupby('Depth_Bin', observed=False)[all_top].mean().T
     binned_means = binned_means.dropna(axis=1, how='all')
 
     # Min-max scale per feature row to [0, 1] for relative heatmap contrast
@@ -948,7 +2308,7 @@ def plot_gradient_heatmap(df: pd.DataFrame, gradient_df: pd.DataFrame, output_di
     ax.set_xticks(tick_indices)
     ax.set_xticklabels([f"{bin_centers[t]:.1f}" for t in tick_indices], rotation=0)
 
-    ax.set_title("Cortico-Medullary Chemical Gradient Transition Heatmap (Top 30 Features)", fontsize=13, fontweight='bold', pad=15)
+    ax.set_title("Cortico-Medullary Monotonic Gradient Heatmap", fontsize=13, fontweight='bold', pad=15)
     ax.set_xlabel("Continuous Depth Axis (0.0 = Outer Cortex ----> 1.0 = Inner Medulla)", fontsize=11, labelpad=10)
     ax.set_ylabel("Quantitative Features", fontsize=11)
 
@@ -1363,11 +2723,19 @@ def plot_organized_chemical_heatmap(
             sel = sub
         elif cat == 'Other Mass Spectrometry Ions':
             # Only include high-confidence unknown ions with strong gradient
-            cond = (sub['spearman_rho_spatial'].abs() >= 0.25) & (sub['fdr_q_spatial'] < 0.05)
+            cond = (
+                (sub['mean_absolute_spearman_rho'] >= rho_min)
+                & (sub['direction_concordance'] >= 0.5)
+                & (sub['mean_fdr_q_value'] < 0.05)
+            )
             sel = sub[cond].head(8)
         else:
-            # Significant monotonic gradient or high eta^2 stripe based on continuous coordinates
-            cond = ((sub['spearman_rho_spatial'].abs() >= rho_min) & (sub['fdr_q_spatial'] < 0.05)) | (sub['eta_squared_H'] >= eta_min)
+            # Significant, directionally consistent monotonic gradients.
+            cond = (
+                (sub['mean_absolute_spearman_rho'] >= rho_min)
+                & (sub['direction_concordance'] >= 0.5)
+                & (sub['mean_fdr_q_value'] < 0.05)
+            )
             sel = sub[cond]
             if len(sel) == 0:
                 sel = sub.head(2)
@@ -1376,7 +2744,7 @@ def plot_organized_chemical_heatmap(
             continue
 
         # Sort within category block by continuous Spearman rho (Cortex-enriched to Medulla-enriched)
-        sel = sel.sort_values(by='spearman_rho_spatial', ascending=True).copy()
+        sel = sel.sort_values(by='mean_spearman_rho', ascending=True).copy()
 
         start_idx = current_row
         end_idx = current_row + len(sel)
@@ -1411,10 +2779,10 @@ def plot_organized_chemical_heatmap(
 
     # Bin the spatial coordinate [0.0, 1.0] into n_bins intervals
     bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
-    df_clean = df[df['Spatial_CM_Coordinate'].notna()].copy()
-    df_clean['Depth_Bin'] = pd.cut(df_clean['Spatial_CM_Coordinate'], bins=bin_edges, labels=False, include_lowest=True)
+    df_clean = df[df['spatial_cm_coordinate'].notna()].copy()
+    df_clean['Depth_Bin'] = pd.cut(df_clean['spatial_cm_coordinate'], bins=bin_edges, labels=False, include_lowest=True)
 
-    binned_means = df_clean.groupby('Depth_Bin')[ordered_features].mean().T
+    binned_means = df_clean.groupby('Depth_Bin', observed=False)[ordered_features].mean().T
     binned_means = binned_means.dropna(axis=1, how='all')
 
     # Min-max scale per feature row to [0, 1] for relative heatmap contrast
@@ -1555,15 +2923,15 @@ def plot_all_features_split_heatmaps(
 
     # Sort all features strictly by Spearman rho (from most Cortex-enriched -> most Medulla-enriched)
     # Sort all features strictly by continuous spatial Spearman rho (from most Cortex-enriched -> most Medulla-enriched)
-    g_sorted = gradient_df.sort_values(by='spearman_rho_spatial', ascending=True).reset_index(drop=True)
+    g_sorted = gradient_df.sort_values(by='mean_spearman_rho', ascending=True).reset_index(drop=True)
     all_features = [f for f in g_sorted['feature'] if f in df.columns]
 
     # Bin continuous spatial depth into intervals
     bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
-    df_clean = df[df['Spatial_CM_Coordinate'].notna()].copy()
-    df_clean['Depth_Bin'] = pd.cut(df_clean['Spatial_CM_Coordinate'], bins=bin_edges, labels=False, include_lowest=True)
+    df_clean = df[df['spatial_cm_coordinate'].notna()].copy()
+    df_clean['Depth_Bin'] = pd.cut(df_clean['spatial_cm_coordinate'], bins=bin_edges, labels=False, include_lowest=True)
 
-    binned_means = df_clean.groupby('Depth_Bin')[all_features].mean().T
+    binned_means = df_clean.groupby('Depth_Bin', observed=False)[all_features].mean().T
     binned_means = binned_means.dropna(axis=1, how='all')
 
     # Min-max scale per feature row to [0, 1]
@@ -1598,8 +2966,8 @@ def plot_all_features_split_heatmaps(
         ax.set_xticklabels([f"{bin_centers[t]:.1f}" for t in tick_indices], rotation=0, fontsize=10)
 
         # First and last continuous spatial rho values in this chunk for title context
-        rho_start = g_sorted.loc[g_sorted['feature'] == chunk_features[0], 'spearman_rho_spatial'].values[0]
-        rho_end = g_sorted.loc[g_sorted['feature'] == chunk_features[-1], 'spearman_rho_spatial'].values[0]
+        rho_start = g_sorted.loc[g_sorted['feature'] == chunk_features[0], 'mean_spearman_rho'].values[0]
+        rho_end = g_sorted.loc[g_sorted['feature'] == chunk_features[-1], 'mean_spearman_rho'].values[0]
 
         ax.set_title(
             f"Cortico-Medullary Continuous Gradient Heatmap (Part {page_idx + 1}/{n_pages})\n"
@@ -1621,17 +2989,15 @@ def plot_all_features_split_heatmaps(
 # ==============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Quantify spatial cortico-medullary gradients across 400+ features.")
+    parser = argparse.ArgumentParser(
+        description="Project cells onto the CM spine and screen per-sample monotonic gradients."
+    )
     parser.add_argument("--input", type=str, default=DEFAULT_INPUT_PARQUET, help="Path to input processed parquet")
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR, help="Output directory")
     parser.add_argument("--no-robust", action="store_true", help="Disable per-sample robust scaling")
     parser.add_argument("--skip-plots", action="store_true", help="Skip generating visualization figures")
-    parser.add_argument("--contrast-low", type=float, default=2.0, help="Lower percentile for high-contrast spatial plots (default: 2.0)")
-    parser.add_argument("--contrast-high", type=float, default=98.0, help="Upper percentile for high-contrast spatial plots (default: 98.0)")
-    parser.add_argument("--optical-cmap", type=str, default="magma", help="Colormap for optical/structural maps (default: 'magma')")
     parser.add_argument("--pixel-size-um", type=float, default=0.65, help="Physical pixel resolution in µm/px (default: 0.65)")
-    parser.add_argument("--heatmap-rho", type=float, default=0.20, help="Minimum absolute Spearman rho for organized heatmap (default: 0.20)")
-    parser.add_argument("--heatmap-eta", type=float, default=0.10, help="Minimum eta-squared for stripe features in heatmap (default: 0.10)")
+    parser.add_argument("--min-valid-cells", type=int, default=30, help="Minimum cells for a sample-feature correlation")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -1642,13 +3008,16 @@ def main():
     print("=" * 80)
     print(f"Input file:       {args.input}")
     print(f"Output dir:       {out_dir}")
-    print(f"Contrast stretch: p{args.contrast_low} - p{args.contrast_high} (cmap: {args.optical_cmap})")
-    print(f"Heatmap filters:  |rho| >= {args.heatmap_rho} or eta^2 >= {args.heatmap_eta}")
+    print("Analysis unit:   one Sample_ID at a time")
     print("=" * 80)
 
     t_all = time.time()
     df_raw = pd.read_parquet(args.input)
     print(f"Loaded {df_raw.shape[0]:,d} rows x {df_raw.shape[1]} columns")
+    pixel_size_column_present = 'pixel_size_um' in df_raw.columns
+    if not pixel_size_column_present:
+        df_raw['pixel_size_um'] = float(args.pixel_size_um)
+        print(f"Added pixel_size_um={args.pixel_size_um} from --pixel-size-um")
 
     # Step 1 & 2: Dataset Preparation & Spatial Axis Modeling
     df_prep, features = prepare_gradient_dataset(df_raw, normalize_robust=not args.no_robust)
@@ -1657,108 +3026,97 @@ def main():
     print("\nComputing spatial centers of mass and 1D continuous backbone coordinates...")
     df_proj, sample_backbones = compute_spatial_centers_and_projection(df_prep, pixel_size_um=args.pixel_size_um)
 
-    # Step 3: Statistical Trend Screening
-    gradient_df = run_gradient_screening(df_proj, features)
-
-    # Attach spatial metadata columns (pixel resolution and physical distance span)
-    gradient_df['pixel_size_um'] = float(args.pixel_size_um)
-
-    # Sort by absolute trend magnitude
-    gradient_df = gradient_df.sort_values(by='spearman_rho_spatial', key=abs, ascending=False).reset_index(drop=True)
+    # Step 3: Statistical Trend Screening, keeping samples independent.
+    gradient_df = run_sample_gradient_screening(
+        df_proj, features, min_valid=args.min_valid_cells
+    )
 
     # Save statistical ranking results
-    parquet_out = out_dir / "cortico_medullary_gradient_ranking.parquet"
-    csv_out = out_dir / "cortico_medullary_gradient_ranking.csv"
+    parquet_out = out_dir / "cortico_medullary_sample_gradient_ranking.parquet"
+    csv_out = out_dir / "cortico_medullary_sample_gradient_ranking.csv"
     gradient_df.to_parquet(parquet_out, index=False)
     gradient_df.to_csv(csv_out, index=False)
 
     # Save complete projected cell-level dataset with distances and Canonical_Region
     cells_parquet_out = out_dir / "cortico_medullary_projected_cells.parquet"
     cells_csv_out = out_dir / "cortico_medullary_projected_cells.csv"
-    df_proj['pixel_size_um'] = float(args.pixel_size_um)
+    if 'pixel_size_um' not in df_proj.columns:
+        df_proj['pixel_size_um'] = float(args.pixel_size_um)
     df_proj.to_parquet(cells_parquet_out, index=False)
 
-    spatial_summary_cols = [
-        c for c in [
-            'UID', 'Sample_ID', 'Centroid_X', 'Centroid_Y', 'Region', 'Canonical_Region', 'Glom',
-            'Spatial_CM_Coordinate', 'Distance_to_Cortex_px', 'Distance_to_Cortex_um',
-            'Lateral_Distance_to_CM_Spine_px', 'Lateral_Distance_to_CM_Spine_um', 'pixel_size_um'
-        ] if c in df_proj.columns
-    ]
-    df_proj[spatial_summary_cols].to_csv(cells_csv_out, index=False)
+    df_proj.to_csv(cells_csv_out, index=False)
+
+    uid_report = validate_uids(df_raw, df_proj)
+    if uid_report["status"] != "match":
+        print(f"UID validation report: {uid_report['status']}")
+        print(json.dumps(uid_report, indent=2))
+    else:
+        print("UID validation report: match")
+
+    config = {
+        "run_timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "script": "spatial_gradient_analysis.py",
+        "spline_version": CM_SPLINE_VERSION,
+        "parameters": {
+            "input": str(Path(args.input).resolve()),
+            "output_dir": str(out_dir.resolve()),
+            "normalize_robust": not args.no_robust,
+            "skip_plots": args.skip_plots,
+            "pixel_size_um_argument": args.pixel_size_um,
+            "min_valid_cells": args.min_valid_cells,
+            "n_milestones": 10000,
+            "distance_column": "spatial_cm_coordinate",
+            "spline_boundary_method": "regional median centers extended to outer and inner boundaries",
+            "signed_lateral_distance_convention": SIGNED_LATERAL_DISTANCE_CONVENTION,
+        },
+        "pixel_size": {
+            "input_pixel_size_um_column_present": pixel_size_column_present,
+            "output_pixel_size_um_added_from_argument": not pixel_size_column_present,
+        },
+        "uid_validation": uid_report,
+        "row_counts": {
+            "input": int(len(df_raw)),
+            "prepared": int(len(df_prep)),
+            "projected": int(len(df_proj)),
+        },
+    }
+    config_out = out_dir / "config.json"
+    config_out.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     print("\n" + "=" * 80)
     print(f"Statistical Screening Complete in {time.time() - t_all:.2f}s!")
     print(f"  Feature Ranking: {parquet_out.name} & {csv_out.name}")
     print(f"  Projected Cells: {cells_parquet_out.name} & {cells_csv_out.name}")
+    print(f"  Run Configuration: {config_out.name}")
     print("=" * 80)
 
-    # Display Top Gradient Metrics
-    print("\n>>> Top 15 Medulla-Enriched Features (Increasing toward Inner Medulla):")
-    medulla_top = gradient_df[gradient_df['spearman_rho_spatial'] > 0].sort_values(by='spearman_rho_spatial', ascending=False).head(15)
-    cols_disp = ['feature', 'spearman_rho_spatial', 'spearman_rho_spatial', 'eta_squared_H', 'cliffs_delta_medulla_vs_cortex', 'fdr_q_tier']
-    print(medulla_top[cols_disp].to_string(index=False))
-
-    print("\n>>> Top 15 Cortex-Enriched Features (Decreasing toward Inner Medulla):")
-    cortex_top = gradient_df[gradient_df['spearman_rho_spatial'] < 0].sort_values(by='spearman_rho_spatial', ascending=True).head(15)
-    print(cortex_top[cols_disp].to_string(index=False))
-
-    print("\n>>> Top 10 Compartment-Specific Features (Non-Linear / Stripe-Enriched):")
-    stripe_top = gradient_df[gradient_df['gradient_direction'].str.contains('Compartment')].sort_values(by='eta_squared_H', ascending=False).head(10)
-    if len(stripe_top) > 0:
-        print(stripe_top[cols_disp].to_string(index=False))
+    print("\n>>> Strongest per-sample monotonic gradients:")
+    print(gradient_df.head(15).to_string(index=False))
 
     # Step 4: Visualizations
     if not args.skip_plots:
         t_plot = time.time()
         print("\n" + "=" * 80)
-        print("  Generating 2D Spatial & 1D Continuous Gradient Visualizations")
+        print("  Generating spline backbone and gradient heatmap")
         print("=" * 80)
 
         # 1. 2D Anatomical Backbone with Centers of Mass
         plot_spatial_anatomical_backbone(df_proj, out_dir, sample_backbones=sample_backbones)
 
-        # # 2. Select top features to visualize
-        # top_plot_features = [
-        #     'PC 48:9 (-CH3)',                     # #1 Medulla marker (rho = +0.73)
-        #     'PS 18:0_20:4 (-H)',                  # #1 Cortex marker (rho = -0.64)
-        #     'SHexCer 42:0;3O (-H)',               # Medullary sulfatide (rho = +0.58)
-        #     'PE 18:2_18:2 (-H) or PE 16:0_20:4 (-H)', # Cortical PE (rho = -0.59)
-        #     'CAR 18:1 (+H)',                      # Stripe / Fatty acid beta-oxidation hotspot
-        #     'Lipid_Unsaturation'                  # Key optical ratio
-        # ]
-
-        # # 3. 2D Spatial WSI Gradient Maps
-        # plot_2d_feature_gradients(df_proj, top_plot_features, out_dir, sample_backbones=sample_backbones)
-
-        # # 4. 1D Continuous LOESS / Gaussian Kernel Profiles
-        # plot_1d_continuous_profiles(df_proj, top_plot_features, gradient_df, out_dir)
-
-        # 5. Multi-Feature Clustered Heatmap (Top 30 overview)
-        plot_gradient_heatmap(df_proj, gradient_df, out_dir, n_bins=50)
-
-        # # 6. High-Contrast Spatial Variation Maps for Optical & Structural Metrics
-        # plot_optical_structural_spatial_maps(
-        #     df_proj, out_dir,
-        #     p_low=args.contrast_low,
-        #     p_high=args.contrast_high,
-        #     cmap=args.optical_cmap,
-        #     sample_backbones=sample_backbones
-        # )
-
-        # 7. Biologically Organized Global Heatmaps (Annotated + Crop-Ready)
+        heatmap_ranking = summarize_sample_gradients(gradient_df)
+        plot_gradient_heatmap(df_proj, heatmap_ranking, out_dir, n_bins=50)
         plot_organized_chemical_heatmap(
-            df_proj, gradient_df, out_dir,
+            df_proj,
+            heatmap_ranking,
+            out_dir,
             n_bins=50,
-            rho_min=args.heatmap_rho,
-            eta_min=args.heatmap_eta
         )
-
-        # 8. Complete Multi-Panel Heatmaps for ALL 469 Features (No Grouping, Max 160 per Heatmap)
         plot_all_features_split_heatmaps(
-            df_proj, gradient_df, out_dir,
+            df_proj,
+            heatmap_ranking,
+            out_dir,
             max_features_per_heatmap=160,
-            n_bins=50
+            n_bins=50,
         )
 
         print(f"All Visualizations Generated in {time.time() - t_plot:.2f}s!")
@@ -1767,4 +3125,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

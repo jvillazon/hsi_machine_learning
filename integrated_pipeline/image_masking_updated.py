@@ -58,7 +58,7 @@ CONFIG = {
     'roi_file_pattern': "{sample_id}_af_ftu_rois-regions.parquet",
 
     # Output destination for the concatenated multi-sample Parquet dataset
-    'output_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all",
+    'output_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois-all",
     'output_filename': "af_ftu_rois.parquet",
     'save_per_sample_parquet': True,
     'export_csv': True,

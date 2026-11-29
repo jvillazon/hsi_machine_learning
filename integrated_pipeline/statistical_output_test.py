@@ -16,7 +16,7 @@ sig_df = query_significant_results(
         "Collagen",
     ],
     facets=[
-        "Cluster1",
+        "Glom",
         # "Cluster2",
         # "Cluster3",
         # "Cluster4",
@@ -52,3 +52,4 @@ sig_df = query_significant_results(
 )
 # Display key columns
 print(sig_df[["analysis_context", "item", "direction", "cliffs_delta", "q_fdr_bh", "is_biologically_significant"]])
+print('done')
