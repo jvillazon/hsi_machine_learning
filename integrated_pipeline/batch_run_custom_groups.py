@@ -30,7 +30,7 @@ from calculate_group_statistics import (
     NORMALIZE_PER_SAMPLE
 )
 
-BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\AF_FTU_statistics_output"
+BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\HSI_data\HSI_SAM_statistics_output"
 WAIT_PID = None
 
 JOBS = [
@@ -100,18 +100,31 @@ JOBS = [
         "folder_name": "Label_statistics_output",
         "clean_col": "Label"
     },
-    {
-        "name": "Label_across_Region",
-        "group_cols": ["Label","Region"],
-        "folder_name": "Label_Region_statistics_output",
-        "clean_col": "Label"
+        {
+        "name": "Group_global",
+        "group_cols": ["group"],
+        "folder_name": "Group_statistics_output",
+        "clean_col": "group"
     },
-    {
-        "name": "Region_across_Label",
-        "group_cols": ["Region","Label"],
-        "folder_name": "Region_Label_statistics_output",
-        "clean_col": "Region"
-    }
+            {
+        "name": "Unit_global",
+        "group_cols": ["unit"],
+        "folder_name": "Unit_statistics_output",
+        "clean_col": "unit"
+    },
+
+    # {
+    #     "name": "Label_across_Region",
+    #     "group_cols": ["Label","Region"],
+    #     "folder_name": "Label_Region_statistics_output",
+    #     "clean_col": "Label"
+    # },
+    # {
+    #     "name": "Region_across_Label",
+    #     "group_cols": ["Region","Label"],
+    #     "folder_name": "Region_Label_statistics_output",
+    #     "clean_col": "Region"
+    # }
 
 
 ]
@@ -151,7 +164,7 @@ def main():
     # Give OS a moment to flush files
     time.sleep(3)
 
-    DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois.parquet-all\af_ftu_rois-processed.parquet"
+    DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\HSI_data\data_processed_srs_outputs\hsi_images_roi_metrics.parquet"
 
 
     # 2. Load dataset

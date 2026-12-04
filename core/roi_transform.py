@@ -239,6 +239,37 @@ def transform_polygon_vertices(
     return [[float(pt[0]), float(pt[1])] for pt in trans]
 
 
+def compute_polygon_area(vertices: np.ndarray) -> float:
+    """Compute polygon area with the shoelace formula."""
+    pts = np.asarray(vertices, dtype=np.float64)
+    if len(pts) < 3:
+        return 0.0
+    cross = pts[:, 0] * np.roll(pts[:, 1], -1) - pts[:, 1] * np.roll(pts[:, 0], -1)
+    return float(0.5 * abs(np.sum(cross)))
+
+
+def derive_polygon_geometry(
+    vertices: Union[List[List[float]], np.ndarray],
+    precision: int = 3,
+) -> Tuple[List[List[float]], float, float, float, str]:
+    """Return closed vertices, centroid, area, and WKT for a polygon."""
+    pts = np.asarray(vertices, dtype=np.float64)
+    if len(pts) > 2 and np.allclose(pts[0], pts[-1]):
+        pts = pts[:-1]
+    if len(pts) < 3:
+        raise ValueError("A polygon requires at least three unique vertices")
+
+    closed = np.vstack([pts, pts[0]])
+    centroid_x = float(np.mean(pts[:, 0]))
+    centroid_y = float(np.mean(pts[:, 1]))
+    area = compute_polygon_area(pts)
+    wkt = "POLYGON ((" + ", ".join(
+        f"{x:.{precision}f} {y:.{precision}f}" for x, y in closed
+    ) + "))"
+    closed_vertices = [[float(x), float(y)] for x, y in closed]
+    return closed_vertices, centroid_x, centroid_y, area, wkt
+
+
 def compose_tile_transform_matrix(
     matrix_canvas: np.ndarray,
     tile_x0: float,

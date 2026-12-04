@@ -659,7 +659,7 @@ def main():
         args.context
     ])
 
-    print(f"\n📂 Loading statistical outputs from:\n   {args.base_dir}")
+    print(f"\n Loading statistical outputs from:\n   {args.base_dir}")
     data = load_statistics_data(
         base_dir=args.base_dir,
         target_tests=[args.test_type],
@@ -667,7 +667,7 @@ def main():
     )
 
     if not data:
-        print("❌ No data loaded. Please verify the base path or context filter.")
+        print("No data loaded. Please verify the base path or context filter.")
         return
 
     # If no filters supplied, or if --overview requested, print comprehensive summary
@@ -683,7 +683,7 @@ def main():
             return
 
     # Execute specific query
-    print(f"\n🔍 Executing query with filters:")
+    print(f"\nExecuting query with filters:")
     if args.metric:
         print(f"   • Metrics: {args.metric}")
     if args.metric_pattern:
@@ -727,7 +727,7 @@ def main():
     )
 
     total_matches = len(filtered_df)
-    print(f"✅ Found {total_matches:,} significant pairwise results matching your criteria.")
+    print(f"Found {total_matches:,} significant pairwise results matching your criteria.")
 
     if total_matches > 0:
         display_table = format_results_table(filtered_df, max_rows=args.max_rows)

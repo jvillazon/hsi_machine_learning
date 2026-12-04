@@ -299,7 +299,7 @@ def plot_umap(embeddings, labels, colors, label_names=None, save_path=None,
 
 def main():
     # .csv file with embedding and label columns
-    data_dir = r"D:\integrated_pipeline\registered_data\CODEX\Clusters-selected"
+    data_dir = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\CODEX\clusters-metadata"
     csv_file = "cluster_info.csv"  # Update with your actual file path
 
     # Load the data
