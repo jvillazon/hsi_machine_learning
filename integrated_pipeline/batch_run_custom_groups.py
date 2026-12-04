@@ -30,19 +30,7 @@ from calculate_group_statistics import (
     NORMALIZE_PER_SAMPLE
 )
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\HSI_data\HSI_SAM_statistics_output"
-=======
 BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
-=======
-BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
-=======
-BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
 WAIT_PID = None
 
 JOBS = [
@@ -159,49 +147,9 @@ JOBS = [
         "folder_name": "lineage_top1_statistics_output",
         "clean_col": "lineage_top1"
     },
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-        {
-        "name": "Group_global",
-        "group_cols": ["group"],
-        "folder_name": "Group_statistics_output",
-        "clean_col": "group"
-    },
-            {
-        "name": "Unit_global",
-        "group_cols": ["unit"],
-        "folder_name": "Unit_statistics_output",
-        "clean_col": "unit"
-    },
-
-    # {
-    #     "name": "Label_across_Region",
-    #     "group_cols": ["Label","Region"],
-    #     "folder_name": "Label_Region_statistics_output",
-    #     "clean_col": "Label"
-    # },
-    # {
-    #     "name": "Region_across_Label",
-    #     "group_cols": ["Region","Label"],
-    #     "folder_name": "Region_Label_statistics_output",
-    #     "clean_col": "Region"
-    # }
-=======
     
 
 
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
-=======
-    
-
-
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
-=======
-    
-
-
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
 
 
 ]
@@ -235,25 +183,7 @@ def main():
     print("BATCH GROUP STATISTICS QUEUE MANAGER")
     print("=" * 90)
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-    # 1. Wait for current run to finish
-    wait_for_process(WAIT_PID)
-
-    # Give OS a moment to flush files
-    time.sleep(3)
-
-    DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\HSI_data\data_processed_srs_outputs\hsi_images_roi_metrics.parquet"
-=======
     DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/af_ftu-gradient-analysis_output/enriched_rois-k5.parquet"
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
-=======
-    DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/af_ftu-gradient-analysis_output/enriched_rois-k5.parquet"
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
-=======
-    DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/af_ftu-gradient-analysis_output/enriched_rois-k5.parquet"
->>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
 
 
     # Load dataset
