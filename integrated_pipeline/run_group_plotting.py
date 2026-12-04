@@ -92,7 +92,8 @@ def run_from_config(config_path: str):
             ignore_zeros=cfg.get("ignore_zeros", True)
         )
         
-        sig_posthoc = ph_df[(ph_df["q_fdr_bh"] < alpha_thresh) & (ph_df["cliffs_delta"].abs() >= effect_thresh)]
+        fdr_col = "q_fdr_by" if "q_fdr_by" in ph_df.columns else ("q_fdr_bh" if "q_fdr_bh" in ph_df.columns else "pval")
+        sig_posthoc = ph_df[(ph_df[fdr_col] < alpha_thresh) & (ph_df["cliffs_delta"].abs() >= effect_thresh)]
         
         if sig_posthoc.empty:
             print(f"[Significance Filter] No metrics met significance threshold (q < {alpha_thresh}, |delta| >= {effect_thresh}). No plots generated.")
