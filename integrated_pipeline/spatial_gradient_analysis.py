@@ -17,7 +17,7 @@ Architecture:
      and the anatomical tier rank, computed across all cells and stratified by biological sample.
    - Regional Compartmentalization: Kruskal-Wallis omnibus H-test and effect size (eta_H^2).
    - Extreme-Tier Separation: Cliff's Delta (delta) between outermost cortex and innermost medulla.
-   - Multiple Testing Correction: Benjamini-Hochberg (BH) FDR q-values.
+   - Multiple Testing Correction: Benjamini-Yekutieli (BY) FDR q-values.
 
 3. Output Master Summary & Ranking:
    - Saves ranked gradient tables (.parquet and .csv).
@@ -53,8 +53,8 @@ import seaborn as sns
 # 1. CONFIGURATION
 # ==============================================================================
 
-DEFAULT_INPUT_PARQUET = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/WSI_data/Dataset_Root/rois-FIB-DN-ftu-glom-all/rois-FIB-DN-ftu-glom-all_processed.parquet"
-DEFAULT_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/gradient-analysis_output"
+DEFAULT_INPUT_PARQUET = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/WSI_data/Dataset_Root/rois-FIB-DN-ftu-glom-all/rois-CODEX-merged_filtered_processed.parquet"
+DEFAULT_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/gradient-analysis_output-final_processed"
 
 REGION_ORDER = [
     'outer cortex',
@@ -830,8 +830,8 @@ def generic_spatial_gradient_summary(
     return summary, detail, deviating
 
 
-def _bh_fdr(values: np.ndarray) -> np.ndarray:
-    """Return Benjamini-Hochberg adjusted p-values in original order."""
+def _by_fdr(values: np.ndarray) -> np.ndarray:
+    """Return Benjamini-Yekutieli adjusted p-values in original order."""
     values = np.asarray(values, dtype=float)
     q = np.full(values.shape, np.nan, dtype=float)
     valid = np.isfinite(values)
@@ -840,15 +840,10 @@ def _bh_fdr(values: np.ndarray) -> np.ndarray:
 
     valid_indices = np.flatnonzero(valid)
     p = values[valid]
-    order = np.argsort(p)
-    ranked = p[order]
-    m = len(ranked)
-    adjusted = ranked * m / np.arange(1, m + 1)
-    adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
-    adjusted = np.clip(adjusted, 0.0, 1.0)
 
-    q_valid = np.empty(m, dtype=float)
-    q_valid[order] = adjusted
+    from statsmodels.stats.multitest import multipletests
+    rejected, q_valid, _, _ = multipletests(p, alpha=0.05, method='fdr_bh')
+    
     q[valid_indices] = q_valid
     return q
 
@@ -1179,13 +1174,14 @@ def generic_ftu_trajectory_screen(
             continue
 
         detail = pd.DataFrame(records)
-        detail['q_fdr_target'] = _bh_fdr(
+
+        detail['q_fdr_target'] = _by_fdr(
             detail['p_target'].to_numpy(dtype=float)
         )
-        detail['q_fdr_counterpart'] = _bh_fdr(
+        detail['q_fdr_counterpart'] = _by_fdr(
             detail['p_counterpart'].to_numpy(dtype=float)
         )
-        detail['q_fdr_specificity'] = _bh_fdr(
+        detail['q_fdr_specificity'] = _by_fdr(
             detail['p_diff_specificity'].to_numpy(dtype=float)
         )
         detail['target_is_significant'] = (
@@ -1356,7 +1352,7 @@ def screen_ftu_trajectory(
         replicate (preserving single-sample features like Redox).
       - Multi-sample concordance: pass sample_filter=None to evaluate all samples
         independently (without coordinate pooling), computing replicate direction
-        concordance, per-sample BH-FDR adjustments, and sample-weighted meta-statistics (Stouffer's meta-Z).
+        concordance, per-sample BY-FDR adjustments, and sample-weighted meta-statistics (Stouffer's meta-Z).
       - Optional counterpart contrast: include_counterparts=False by default to keep
         focus strictly on the target FTU trajectory.
       - match_counterparts: 'coordinate_bounds' (default, matches target continuous depth interval),
@@ -1367,7 +1363,7 @@ def screen_ftu_trajectory(
     Returns
     -------
     pd.DataFrame or (pd.DataFrame, Dict[str, pd.DataFrame])
-        Ranked trajectory results with effect sizes, p-values, BH-FDR q-values,
+        Ranked trajectory results with effect sizes, p-values, BY-FDR q-values,
         sample size counts, and per-sample evaluations.
     """
     # 1. Detect assay type: Single-cell CODEX vs Pre-segmented AF ROIs
@@ -1396,7 +1392,7 @@ def screen_ftu_trajectory(
         'ROI_Number', 'ROI_instance', 'Centroid_X', 'Centroid_Y', 'Area_px',
         'Image_Width', 'Image_Height', 'pixel_size_um',
         'lateral_disp_to_spine_px', 'lateral_disp_to_spine_um',
-        'Anatomical_Tier', 'distance_to_cortex_px', 'distance_to_cortex_um',
+        'Anatomical_Tier', 'distance_to_cortex_px', 'distance_to_cortex_um', 'slice_index',
         coord_col
     ] + group_keys
 
@@ -1526,9 +1522,9 @@ def screen_ftu_trajectory(
 
         res_df = pd.DataFrame(records)
         if not res_df.empty:
-            res_df['q_fdr_bh'] = _bh_fdr(res_df['p_value'].to_numpy(dtype=float))
+            res_df['q_fdr_by'] = _by_fdr(res_df['p_value'].to_numpy(dtype=float))
             if include_counterparts and 'p_specificity' in res_df.columns:
-                res_df['q_fdr_specificity'] = _bh_fdr(res_df['p_specificity'].to_numpy(dtype=float))
+                res_df['q_fdr_specificity'] = _by_fdr(res_df['p_specificity'].to_numpy(dtype=float))
             res_df = res_df.sort_values(by='p_value', ascending=True).reset_index(drop=True)
             if return_per_sample:
                 return res_df, {s_id: res_df}
@@ -1630,7 +1626,7 @@ def screen_ftu_trajectory(
         feats_s = list(s_records.keys())
         pvals_s = [s_records[f]['pval'] for f in feats_s]
         if pvals_s:
-            qvals_s = _bh_fdr(np.asarray(pvals_s, dtype=float))
+            qvals_s = _by_fdr(np.asarray(pvals_s, dtype=float))
             for f, q in zip(feats_s, qvals_s):
                 s_records[f]['qval'] = float(q)
                 s_records[f]['direction'] = (
@@ -1776,9 +1772,9 @@ def screen_ftu_trajectory(
 
     comb_df = pd.DataFrame(combined_records)
     if not comb_df.empty:
-        comb_df['meta_q_fdr_bh'] = _bh_fdr(comb_df['meta_p_value'].to_numpy(dtype=float))
+        comb_df['meta_q_fdr_by'] = _by_fdr(comb_df['meta_p_value'].to_numpy(dtype=float))
         if include_counterparts and 'meta_p_specificity' in comb_df.columns:
-            comb_df['meta_q_fdr_specificity'] = _bh_fdr(comb_df['meta_p_specificity'].to_numpy(dtype=float))
+            comb_df['meta_q_fdr_specificity'] = _by_fdr(comb_df['meta_p_specificity'].to_numpy(dtype=float))
         comb_df = comb_df.sort_values(by='meta_p_value', ascending=True).reset_index(drop=True)
 
     if return_per_sample:
@@ -1795,7 +1791,7 @@ def screen_ftu_trajectory(
                     'n_instances': e['n'],
                     'spearman_rho': e['rho'],
                     'p_value': e['pval'],
-                    'q_fdr_bh': e.get('qval', np.nan),
+                    'q_fdr_by': e.get('qval', np.nan),
                     'direction': e.get('direction', 'increases_toward_medulla' if e['rho'] > 0 else 'decreases_toward_medulla'),
                 }
                 if include_counterparts and 'p_diff' in e:
@@ -2038,7 +2034,7 @@ def plot_spatial_anatomical_backbone(
             if len(r_pts) > 0:
                 ax.scatter(
                     r_pts['Centroid_X'], r_pts['Centroid_Y'],
-                    s=2*aspect, alpha=0.45,
+                    s=5*aspect, alpha=0.45,
                     color=CANONICAL_REGION_COLORS.get(reg_name, '#999999'),
                     rasterized=True
                 )

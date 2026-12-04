@@ -249,7 +249,7 @@ def run_dunns_posthoc_fdr(
     
     Features:
     - Uses exact pooled Kruskal-Wallis rank sums with tie adjustments (Dunn, 1964).
-    - Benjamini-Hochberg FDR control (less conservative, higher statistical power than Bonferroni).
+    - Benjamini-Hochberg FDR control 
     - High-performance Cliff's Delta (δ) and Romano 95% CIs.
     - Dual significance check: is_significant_fdr AND is_biologically_significant (|δ| >= min_cliffs_delta).
     """
@@ -331,10 +331,12 @@ def run_dunns_posthoc_fdr(
         
     res_df = pd.DataFrame(records)
     
-    # Benjamini-Hochberg (BH) False Discovery Rate (FDR)
-    _, q_vals, _, _ = multipletests(res_df['pval_raw'], alpha=alpha, method='fdr_bh')
-    res_df['pval'] = q_vals   # Standardized to 'pval' for compatibility with visualization routines
-    res_df['q_fdr_bh'] = q_vals
+    # Benjamini-Hochberg (BH) & Benjamini-Yekutieli (BY) False Discovery Rate (FDR)
+    _, q_vals_bh, _, _ = multipletests(res_df['pval_raw'], alpha=alpha, method='fdr_bh')
+    _, q_vals_by, _, _ = multipletests(res_df['pval_raw'], alpha=alpha, method='fdr_by')
+    res_df['q_fdr_bh'] = q_vals_bh
+    res_df['q_fdr_by'] = q_vals_by
+    res_df['pval'] = q_vals_by   # Primary FDR-adjusted p-value (BY) for downstream compatibility
     res_df['significance'] = res_df['pval'].apply(p_to_stars)
     res_df['is_significant'] = res_df['pval'] < alpha
     res_df['is_biologically_significant'] = (res_df['pval'] < alpha) & (res_df['cliffs_delta'].abs() >= min_cliffs_delta)

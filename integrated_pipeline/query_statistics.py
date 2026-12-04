@@ -180,10 +180,10 @@ def load_statistics_data(
 ) -> Dict[str, pd.DataFrame]:
     """
     Loads statistics datasets from the directory.
-    Default tests: ['dunns_posthoc_fdr_cliffs_delta', 'kruskal_wallis_results']
+    Default tests: ['dunns_posthoc_fdr_by_cliffs_delta', 'kruskal_wallis_results']
     """
     if target_tests is None:
-        target_tests = ['dunns_posthoc_fdr_cliffs_delta', 'kruskal_wallis_results']
+        target_tests = ['dunns_posthoc_fdr_by_cliffs_delta', 'kruskal_wallis_results']
 
     base_path = Path(base_dir)
     if not base_path.exists():
@@ -201,20 +201,30 @@ def load_statistics_data(
         analysis_context = subdir.name
         for test_name in target_tests:
             df = None
-            parquet_path = subdir / f"{test_name}.parquet"
-            csv_path = subdir / f"{test_name}.csv"
+            if test_name == "dunns_posthoc_fdr_by_cliffs_delta":
+                candidates = ["dunns_posthoc_fdr_by_cliffs_delta", "dunns_posthoc_fdr_cliffs_delta"]
+            elif test_name == "dunns_posthoc_fdr_cliffs_delta":
+                candidates = ["dunns_posthoc_fdr_cliffs_delta", "dunns_posthoc_fdr_by_cliffs_delta"]
+            else:
+                candidates = [test_name]
 
-            if prefer_parquet and parquet_path.exists():
-                try:
-                    df = pd.read_parquet(parquet_path)
-                except Exception as e:
-                    print(f"Warning: Failed to load {parquet_path}: {e}. Trying CSV...")
-            
-            if df is None and csv_path.exists():
-                try:
-                    df = pd.read_csv(csv_path)
-                except Exception as e:
-                    print(f"Warning: Failed to load {csv_path}: {e}")
+            for cand in candidates:
+                parquet_path = subdir / f"{cand}.parquet"
+                csv_path = subdir / f"{cand}.csv"
+
+                if prefer_parquet and parquet_path.exists():
+                    try:
+                        df = pd.read_parquet(parquet_path)
+                        break
+                    except Exception as e:
+                        print(f"Warning: Failed to load {parquet_path}: {e}. Trying CSV...")
+                
+                if df is None and csv_path.exists():
+                    try:
+                        df = pd.read_csv(csv_path)
+                        break
+                    except Exception as e:
+                        print(f"Warning: Failed to load {csv_path}: {e}")
 
             if df is not None:
                 df["analysis_context"] = analysis_context
@@ -228,6 +238,15 @@ def load_statistics_data(
                 results[key] = df
 
     return results
+
+
+def _resolve_pval_col(df: pd.DataFrame, use_fdr: bool = True) -> str:
+    if use_fdr:
+        if "q_fdr_by" in df.columns:
+            return "q_fdr_by"
+        if "q_fdr_bh" in df.columns:
+            return "q_fdr_bh"
+    return "pval_raw"
 
 
 def query_significant_results(
@@ -247,7 +266,7 @@ def query_significant_results(
     facet_col: Optional[Union[str, List[str]]] = None,
     min_cliffs_delta: Optional[float] = None,
     effect_magnitudes: Optional[List[str]] = None,
-    test_type: str = "dunns_posthoc_fdr_cliffs_delta",
+    test_type: str = "dunns_posthoc_fdr_by_cliffs_delta",
     analysis_context: Optional[Union[str, List[str]]] = None,
     filter_both_zero: bool = False,
 ) -> pd.DataFrame:
@@ -289,18 +308,19 @@ def query_significant_results(
             ):
                 continue
 
-        # Significance filter
-        if test_type == "dunns_posthoc_fdr_cliffs_delta":
-            pval_col = "q_fdr_bh" if (use_fdr and "q_fdr_bh" in dff.columns) else "pval_raw"
-            if pval_col in dff.columns:
+        # Significance filter (alpha >= 1.0 or None disables p-value filtering, e.g. for majority summaries)
+        if alpha is not None and alpha < 1.0:
+            if test_type in ["dunns_posthoc_fdr_by_cliffs_delta", "dunns_posthoc_fdr_cliffs_delta"]:
+                pval_col = _resolve_pval_col(dff, use_fdr=use_fdr)
+                if pval_col in dff.columns:
+                    dff = dff[dff[pval_col] < alpha]
+            elif test_type == "kruskal_wallis_results":
+                pval_col = "p_unc"
+                if pval_col in dff.columns:
+                    dff = dff[dff[pval_col] < alpha]
+            elif "Van_Elteren_p" in dff.columns:
+                pval_col = "Van_Elteren_p"
                 dff = dff[dff[pval_col] < alpha]
-        elif test_type == "kruskal_wallis_results":
-            pval_col = "p_unc"
-            if pval_col in dff.columns:
-                dff = dff[dff[pval_col] < alpha]
-        elif "Van_Elteren_p" in dff.columns:
-            pval_col = "Van_Elteren_p"
-            dff = dff[dff[pval_col] < alpha]
 
         if dff.empty:
             continue
@@ -477,8 +497,9 @@ def query_directional_majority(
         if pd.isna(delta):
             continue
         target_delta = float(delta if a_is_target else -delta)
+        fdr_val = row.get("q_fdr_by") if row.get("q_fdr_by") is not None else row.get("q_fdr_bh")
         p_value = (
-            pd.to_numeric(row.get("q_fdr_bh"), errors="coerce")
+            pd.to_numeric(fdr_val, errors="coerce")
             if use_fdr
             else pd.to_numeric(row.get("pval_raw"), errors="coerce")
         )
@@ -494,6 +515,7 @@ def query_directional_majority(
             "target_group": target,
             "counterpart_group": counterpart,
             "target_cliffs_delta": target_delta,
+            "q_fdr_by": row.get("q_fdr_by"),
             "q_fdr_bh": row.get("q_fdr_bh"),
             "pval_raw": row.get("pval_raw"),
             "target_is_significantly_higher": significant and target_delta > 0,
@@ -595,7 +617,7 @@ def generic_directional_comparison_summary(
         analysis_context=analysis_context,
         facet_col=facet_col,
         facets=facets,
-        test_type="dunns_posthoc_fdr_cliffs_delta",
+        test_type="dunns_posthoc_fdr_by_cliffs_delta",
         filter_both_zero=filter_both_zero,
     )
     if pairs.empty:
@@ -671,9 +693,10 @@ def generic_directional_comparison_summary(
                 else np.nan
             )
 
+        fdr_val = row.get("q_fdr_by") if row.get("q_fdr_by") is not None else row.get("q_fdr_bh")
         p_value = pd.to_numeric(
             pd.Series([
-                row.get("q_fdr_bh")
+                fdr_val
                 if use_fdr
                 else row.get("pval_raw")
             ]),
@@ -968,7 +991,7 @@ def display_overview(
     including chemical class breakdowns.
     """
     print("\n" + "=" * 95)
-    print(f"📊 STATISTICAL RESULTS OVERVIEW (Threshold: p < {alpha}, {'FDR-adjusted q_fdr_bh' if use_fdr else 'Raw pval'})")
+    print(f"📊 STATISTICAL RESULTS OVERVIEW (Threshold: p < {alpha}, {'FDR-adjusted' if use_fdr else 'Raw pval'})")
     print("=" * 95)
 
     summary_rows = []
@@ -976,8 +999,8 @@ def display_overview(
 
     for key, df in data_dict.items():
         ctx, test = key.split("::")
-        if test == "dunns_posthoc_fdr_cliffs_delta":
-            pcol = "q_fdr_bh" if (use_fdr and "q_fdr_bh" in df.columns) else "pval_raw"
+        if test in ["dunns_posthoc_fdr_by_cliffs_delta", "dunns_posthoc_fdr_cliffs_delta"]:
+            pcol = _resolve_pval_col(df, use_fdr=use_fdr)
             sig_mask = df[pcol] < alpha
             sig_df = df[sig_mask].copy()
             sig_df["analysis_context"] = ctx
@@ -1056,6 +1079,7 @@ def format_results_table(df: pd.DataFrame, max_rows: int = 50) -> pd.DataFrame:
         "effect_size_magnitude",
         "diff",
         "pct_diff",
+        "q_fdr_by",
         "q_fdr_bh",
         "pval_raw"
     ]
@@ -1069,6 +1093,8 @@ def format_results_table(df: pd.DataFrame, max_rows: int = 50) -> pd.DataFrame:
         display_df["diff"] = display_df["diff"].map(lambda x: f"{x:.4g}" if pd.notnull(x) else "")
     if "pct_diff" in display_df.columns:
         display_df["pct_diff"] = display_df["pct_diff"].map(lambda x: f"{x:.1f}%" if pd.notnull(x) else "")
+    if "q_fdr_by" in display_df.columns:
+        display_df["q_fdr_by"] = display_df["q_fdr_by"].map(lambda x: f"{x:.3e}" if pd.notnull(x) else "")
     if "q_fdr_bh" in display_df.columns:
         display_df["q_fdr_bh"] = display_df["q_fdr_bh"].map(lambda x: f"{x:.3e}" if pd.notnull(x) else "")
     if "pval_raw" in display_df.columns:
@@ -1100,7 +1126,7 @@ def parse_args():
     parser.add_argument(
         "--raw-p",
         action="store_true",
-        help="Use uncorrected pval_raw instead of FDR q_fdr_bh"
+        help="Use uncorrected pval_raw instead of FDR"
     )
     parser.add_argument(
         "--metric",
@@ -1179,9 +1205,9 @@ def parse_args():
     parser.add_argument(
         "--test-type",
         type=str,
-        default="dunns_posthoc_fdr_cliffs_delta",
-        choices=["dunns_posthoc_fdr_cliffs_delta", "kruskal_wallis_results", "stratified_replicate_wilcoxon"],
-        help="Statistical test to query (default: dunns_posthoc_fdr_cliffs_delta)"
+        default="dunns_posthoc_fdr_by_cliffs_delta",
+        choices=["dunns_posthoc_fdr_by_cliffs_delta", "dunns_posthoc_fdr_cliffs_delta", "kruskal_wallis_results", "stratified_replicate_wilcoxon"],
+        help="Statistical test to query (default: dunns_posthoc_fdr_by_cliffs_delta)"
     )
     parser.add_argument(
         "--max-rows",
@@ -1266,7 +1292,7 @@ def main():
         print(f"   • min |Cliff's Delta|: {args.min_cliffs_delta}")
     if args.effect_magnitude:
         print(f"   • Effect Magnitude: {args.effect_magnitude}")
-    print(f"   • Threshold: p < {args.alpha} ({'FDR q_fdr_bh' if use_fdr else 'Raw pval'})\n")
+    print(f"   • Threshold: p < {args.alpha} ({'FDR-adjusted' if use_fdr else 'Raw pval'})\n")
 
     filtered_df = query_significant_results(
         data_dict=data,

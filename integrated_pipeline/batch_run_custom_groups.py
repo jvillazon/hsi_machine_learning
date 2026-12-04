@@ -30,51 +30,30 @@ from calculate_group_statistics import (
     NORMALIZE_PER_SAMPLE
 )
 
-BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/gradient-analysis_output"
+BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
 WAIT_PID = None
 
 JOBS = [
-    # {
-    #     "name": "VISIUM_cell_identity_across_Label",
-    #     "group_cols": ["VISIUM_cell_identity", "Label"],
-    #     "folder_name": "VISIUM_cell_identity_Label_statistics_output",
-    #     "clean_col": "VISIUM_cell_identity"
-    # },
-    # {
-    #     "name": "VISIUM_cell_state_across_Label",
-    #     "group_cols": ["VISIUM_cell_state", "Label"],
-    #     "folder_name": "VISIUM_cell_state_Label_statistics_output",
-    #     "clean_col": "VISIUM_cell_state"
-    # },
-    # {
-    #     "name": "FIB_across_Label",
-    #     "group_cols": ["FIB", "Label"],
-    #     "folder_name": "FIB_Label_statistics_output",
-    #     "clean_col": "FIB"
-    # },
-    # {
-    #     "name": "VISIUM_cell_identity_across_Region",
-    #     "group_cols": ["VISIUM_cell_identity", "Region"],
-    #     "folder_name": "VISIUM_cell_identity_Region_statistics_output",
-    #     "clean_col": "VISIUM_cell_identity"
-    # },
+
+
     # {
     #     "name": "Region_across_VISIUM_cell_identity",
     #     "group_cols": ["Region", "VISIUM_cell_identity"],
     #     "folder_name": "Region_VISIUM_cell_identity_statistics_output",
-    #     "clean_col": "Region"
+    #     "clean_col": "VISIUM_cell_identity"
     # },
     # {
-    #     "name": "FTU_across_Region",
-    #     "group_cols": ["FTU", "Region"],
-    #     "folder_name": "FTU_Region_statistics_output",
-    #     "clean_col": "FTU"
+    #     "name": "VISIUM_cell_state_across_VISIUM_cell_identity",
+    #     "group_cols": ["VISIUM_cell_state", "VISIUM_cell_identity"],
+    #     "folder_name": "VISIUM_cell_state_VISIUM_cell_identity_statistics_output",
+    #     "clean_col": "VISIUM_cell_state"
     # },
+
     # {
     #     "name": "Region_across_FTU",
     #     "group_cols": ["Region","FTU"],
     #     "folder_name": "Region_FTU_statistics_output",
-    #     "clean_col": "Region"
+    #     "clean_col": "FTU"
     # },
     # {
     #     "name": "VISIUM_cell_identity_global",
@@ -104,39 +83,71 @@ JOBS = [
     #     "name": "Region_across_Label",
     #     "group_cols": ["Region","Label"],
     #     "folder_name": "Region_Label_statistics_output",
-    #     "clean_col": "Region"
-    # }
+    #     "clean_col": "Label"
+    # },
 
-    {
-        "name": "Unit_global",
-        "group_cols": ["unit"],
-        "folder_name": "unit_statistics_output",
-        "clean_col": "unit"
-    },
+    # {
+    #     "name": "Unit_global",
+    #     "group_cols": ["unit"],
+    #     "folder_name": "unit_statistics_output",
+    #     "clean_col": "unit"
+    # },
     #     {
     #     "name": "Label_global",
     #     "group_cols": ["Label"],
     #     "folder_name": "Label_statistics_output",
     #     "clean_col": "Label"
     # },
+    #     {
+    #     "name": "Group_global",
+    #     "group_cols": ["group"],
+    #     "folder_name": "group_statistics_output",
+    #     "clean_col": "group"
+    # },
+    #         {
+    #     "name": "Region_across_Group",
+    #     "group_cols": ["Region", "group"],
+    #     "folder_name": "Region_group_statistics_output",
+    #     "clean_col": "group"
+    # },
+    #             {
+    #     "name": "Region_across_Unit",
+    #     "group_cols": ["Region", "unit"],
+    #     "folder_name": "Region_unit_statistics_output",
+    #     "clean_col": "unit"
+    # },
+    # {
+    #     "name": "Unit_across_Region",
+    #     "group_cols": ["unit","Region"],
+    #     "folder_name": "unit_Region_statistics_output",
+    #     "clean_col": "unit"
+    # },
+
+    # {
+    #     "name": "FIB_across_Label",
+    #     "group_cols": ["FIB", "Label"],
+    #     "folder_name": "FIB_Label_statistics_output",
+    #     "clean_col": "FIB"
+    # },
+    #     {
+    #     "name": "Label_across_VISIUM_cell_identity",
+    #     "group_cols": ["Label", "VISIUM_cell_identity"],
+    #     "folder_name": "Label_VISIUM_cell_identity_statistics_output",
+    #     "clean_col": "VISIUM_cell_identity"
+    # },
+    # {
+    #     "name": "VISIUM_cell_identity_across_Label",
+    #     "group_cols": ["VISIUM_cell_identity", "Label"],
+    #     "folder_name": "VISIUM_cell_identity_Label_statistics_output",
+    #     "clean_col": "VISIUM_cell_identity"
+    # },
         {
-        "name": "Group_global",
-        "group_cols": ["group"],
-        "folder_name": "group_statistics_output",
-        "clean_col": "group"
+        "name": "lineage_top1_global",
+        "group_cols": ["lineage_top1"],
+        "folder_name": "lineage_top1_statistics_output",
+        "clean_col": "lineage_top1"
     },
-            {
-        "name": "Region_across_Group",
-        "group_cols": ["Region", "group"],
-        "folder_name": "Region_group_statistics_output",
-        "clean_col": "Region"
-    },
-                {
-        "name": "Region_across_Unit",
-        "group_cols": ["Region", "unit"],
-        "folder_name": "Region_unit_statistics_output",
-        "clean_col": "Region"
-    },
+    
 
 
 
@@ -172,7 +183,7 @@ def main():
     print("BATCH GROUP STATISTICS QUEUE MANAGER")
     print("=" * 90)
 
-    DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/WSI_data/Dataset_Root/rois-FIB-DN-ftu-glom-all/rois-FIB-DN-ftu-glom-all_processed.parquet"
+    DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/af_ftu-gradient-analysis_output/enriched_rois-k5.parquet"
 
 
     # Load dataset
@@ -190,6 +201,7 @@ def main():
     for i, job in enumerate(JOBS, 1):
         group_cols = job["group_cols"]
         out_dir = os.path.join(BASE_OUTPUT_DIR, job["folder_name"])
+    
         clean_col = job["clean_col"]
 
         print("\n" + "#" * 90)
@@ -200,7 +212,11 @@ def main():
 
         # Filter out unannotated / empty string values for the primary comparison column
         s = df_master[clean_col].astype(str).str.strip()
-        valid_mask = df_master[clean_col].notna() & (~s.isin(["", "nan", "None", "NA"]))
+        # Filter out values
+        exclude_from_clean_col = ["", "nan", "None", "NA"]
+        if clean_col == "lineage_top1":
+            exclude_from_clean_col.extend(["unmatched_in_spot", "out_of_range"])
+        valid_mask = df_master[clean_col].notna() & (~s.isin(exclude_from_clean_col))
         df_job = df_master[valid_mask].copy()
         print(f"  Filtered '{clean_col}' from {len(df_master):,} down to {len(df_job):,} annotated rows.")
 

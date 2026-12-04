@@ -12,7 +12,7 @@ Features:
 - Robust Statistical Testing:
     * Kruskal-Wallis H-Test (omnibus variation in group medians & η²_H effect size)
     * Dunn's Post-Hoc Test (pairwise rank-sum tests with exact tie adjustments)
-    * Benjamini-Hochberg (BH) False Discovery Rate (FDR) multiplicity correction
+    * Benjamini-Hochberg (BH) and Benjamini-Yekutieli (BY) False Discovery Rate (FDR) multiplicity correction
     * Cliff's Delta (δ) Non-Parametric Effect Size with Romano et al. (2006) 95% CIs
     * Van Elteren Stratified Wilcoxon across biological replicates (Sample ID / tissue_id)
     * Biological Concordance Validation (Micro-observation vs. Macro-replicate agreement)
@@ -35,6 +35,7 @@ from typing import List, Dict, Tuple, Optional, Union, Any
 
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
 
 # Add parent directory to sys.path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -68,12 +69,12 @@ GROUP_COLS = ["Label"]       # 1 or 2 columns, e.g. ["Region", "Label"] or ["gro
 COMBINE_TWO_GROUPS = False             # False = faceted per 2nd column; True = combined "group | mask_name"
 ALPHA = 0.05                           # Significance threshold
 MIN_CLIFFS_DELTA = 0.147               # Biological significance cutoff: Negligible (<0.147), Small (0.147), Medium (0.33), Large (0.474)
-IGNORE_ZEROS = True                   # True = filter 0 values; False = keep 0s
+IGNORE_ZEROS = False                  # True = filter 0 values; False = keep 0s
 STATS_MODE = "nonparametric"           # "nonparametric" (default) or "parametric"
 
 # Normalization settings (applied per biological sample before group comparisons)
 # Options: "zscore", "robust" (median/IQR), "minmax", or None / False
-NORMALIZE_PER_SAMPLE: Optional[str] = "robust"
+NORMALIZE_PER_SAMPLE: Optional[str] = None
 
 # Sample / Biological Replicate Column (e.g. "Sample_ID", "Sample ID", "tissue_id", "sample_id", "Animal")
 SAMPLE_ID_CANDIDATES = ["Sample_ID", "Sample ID", "tissue_id", "sample_id", "Source_ID"]
@@ -90,6 +91,10 @@ EXCLUDE_COLS = [
     "Label", "Sample ID", "Sample_ID", "tissue_id",
     "umap_1", "umap_2", "UMAP_1", "UMAP_2",
     "pixel_size_um", "Pixel_Size_um", "FOV_Number", "Instance_Label",
+    "nearest_spot_id", "Anatomical_Tier", "spatial_cm_coordinate", "distance_to_cortex_px",
+    "distance_to_cortex_um", "lateral_disp_to_spine_px", "lateral_disp_to_spine_um", "nearest_spot_dist", "lineage_spot_pct", "lineage_top1_pct", "global_top1_pct"
+
+
 ]
 
 
@@ -341,7 +346,7 @@ def run_group_statistics_pipeline(
     
     In Non-Parametric Mode (default):
     - Kruskal-Wallis H-test & η²_H
-    - Dunn's Post-Hoc Test with Benjamini-Hochberg (BH) FDR correction
+    - Dunn's Post-Hoc Test with Benjamini-Hochberg (BH) and Benjamini-Yekutieli (BY) FDR correction
     - Cliff's Delta (δ) effect size & Romano 95% CIs
     - Van Elteren Stratified Wilcoxon test across biological replicates
     - Non-parametric descriptive statistics (Median, IQR, Q25, Q75, MAD, Replicate Counts)
@@ -373,21 +378,31 @@ def run_group_statistics_pipeline(
     # Resolve biological sample column
     resolved_sample_col = sample_col if sample_col and sample_col in df.columns else detect_sample_column(df)
     
+
+    d = df.copy()
+    
+    # if 'Label' in d.columns and 'Region' in d.columns:
+    #     unit_size = d.groupby('Label')['Label'].transform('count')
+    #     unit_group_size = d.groupby(['Region', 'Label'])['Label'].transform('count')
+    #     d['Percentage'] = (unit_group_size / unit_size) * 100
+    #     d = d[d['Percentage'] >= 5].copy()
+    #     d = d.drop(columns=['Percentage'])
+
     print("=" * 80)
     print("Starting Group Statistical Analysis Pipeline")
     print(f"Mode:               {mode.upper()}")
-    print(f"Data instances:     {df.shape[0]:,} rows x {df.shape[1]} columns")
+    print(f"Data instances (filtered):     {d.shape[0]:,} rows x {d.shape[1]} columns")
     print(f"Metrics ({len(valid_metrics)}):       {valid_metrics[:5]}{'...' if len(valid_metrics) > 5 else ''}")
     print(f"Grouping:           {group_cols} | Combine: {combine_two_groups} | Alpha: {alpha}")
     if mode == "nonparametric":
-        print(f"FDR Correction:     Benjamini-Hochberg (BH)")
+        print(f"FDR Correction:     Benjamini-Hochberg (BH) and Benjamini-Yekutieli (BY)")
         print(f"Effect Size:        Cliff's Delta (delta) [Threshold: |delta| >= {min_cliffs_delta}]")
         print(f"Sample Stratification: {resolved_sample_col if resolved_sample_col else 'None detected'}")
     if normalize_method:
         print(f"Per-Sample Norm:    {str(normalize_method).upper()} (sample col: {resolved_sample_col})")
     print("=" * 80)
 
-    d = df.copy()
+
     if normalize_method and resolved_sample_col:
         print(f"Applying per-sample {str(normalize_method).upper()} normalization across '{resolved_sample_col}'...")
         d = normalize_per_sample(
@@ -402,7 +417,12 @@ def run_group_statistics_pipeline(
     desc_records = []
     stratified_records = []
 
-    for i, item in enumerate(valid_metrics, 1):
+    def _process_single_feature(item: str, d: pd.DataFrame):
+        omni_rec = []
+        posthoc_rec = []
+        desc_rec = []
+        strat_rec = []
+
         if len(group_cols) == 1:
             g_col = group_cols[0]
             
@@ -413,12 +433,12 @@ def run_group_statistics_pipeline(
                 desc['facet'] = None
                 desc['facet_col'] = None
                 desc['facet_name'] = None
-                desc_records.append(desc)
+                desc_rec.append(desc)
                 
                 # 2. Kruskal-Wallis omnibus
                 kw = run_kruskal_wallis(d, item, g_col, ignore_zeros=ignore_zeros)
                 if kw is not None:
-                    omnibus_records.append({
+                    omni_rec.append({
                         **kw, 
                         "item": item, 
                         "group_by": g_col, 
@@ -439,22 +459,22 @@ def run_group_statistics_pipeline(
                     ph["facet"] = None
                     ph["facet_col"] = None
                     ph["facet_name"] = None
-                    posthoc_records.append(ph)
+                    posthoc_rec.append(ph)
                     
-                # 4. Stratified Wilcoxon across Sample ID
-                if resolved_sample_col:
-                    strat = run_stratified_sample_wilcoxon(d, item, g_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
-                    if strat is not None and not strat.empty:
-                        strat = strat.copy()
-                        strat["item"] = item
-                        strat["group_by"] = g_col
-                        strat["group_A"] = strat["Group_A"]
-                        strat["group_B"] = strat["Group_B"]
-                        strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
-                        strat["facet"] = None
-                        strat["facet_col"] = None
-                        strat["facet_name"] = None
-                        stratified_records.append(strat)
+                # # 4. Stratified Wilcoxon across Sample ID
+                # if resolved_sample_col:
+                #     strat = run_stratified_sample_wilcoxon(d, item, g_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
+                #     if strat is not None and not strat.empty:
+                #         strat = strat.copy()
+                #         strat["item"] = item
+                #         strat["group_by"] = g_col
+                #         strat["group_A"] = strat["Group_A"]
+                #         strat["group_B"] = strat["Group_B"]
+                #         strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
+                #         strat["facet"] = None
+                #         strat["facet_col"] = None
+                #         strat["facet_name"] = None
+                #         strat_rec.append(strat)
             else:
                 # Legacy parametric mode
                 desc = compute_nonparametric_descriptives(d, item, g_col, sample_col=resolved_sample_col, ignore_zeros=ignore_zeros)
@@ -462,11 +482,11 @@ def run_group_statistics_pipeline(
                 desc['facet'] = None
                 desc['facet_col'] = None
                 desc['facet_name'] = None
-                desc_records.append(desc)
+                desc_rec.append(desc)
                 
                 aov, ph = run_welch_games_howell(d, item, g_col, alpha=alpha, ignore_zeros=ignore_zeros)
                 if aov is not None:
-                    omnibus_records.append({
+                    omni_rec.append({
                         **aov, 
                         "item": item, 
                         "group_by": g_col, 
@@ -484,7 +504,7 @@ def run_group_statistics_pipeline(
                     ph["facet"] = None
                     ph["facet_col"] = None
                     ph["facet_name"] = None
-                    posthoc_records.append(ph)
+                    posthoc_rec.append(ph)
 
         elif len(group_cols) == 2:
             g1, g2 = group_cols
@@ -498,11 +518,11 @@ def run_group_statistics_pipeline(
                     desc['facet'] = None
                     desc['facet_col'] = g2
                     desc['facet_name'] = None
-                    desc_records.append(desc)
+                    desc_rec.append(desc)
                     
                     kw = run_kruskal_wallis(d, item, combo_col, ignore_zeros=ignore_zeros)
                     if kw is not None:
-                        omnibus_records.append({
+                        omni_rec.append({
                             **kw, 
                             "item": item, 
                             "group_by": f"{g1}+{g2} (combined)", 
@@ -526,32 +546,32 @@ def run_group_statistics_pipeline(
                         ph["facet_col"] = g2
                         ph["facet_name"] = np.where(ph["facet_A"] == ph["facet_B"], ph["facet_A"], ph["facet_A"] + " vs " + ph["facet_B"])
                         ph["facet"] = np.where(ph["facet_A"] == ph["facet_B"], f"{g2}=" + ph["facet_A"], f"{g2}=" + ph["facet_A"] + " vs " + f"{g2}=" + ph["facet_B"])
-                        posthoc_records.append(ph)
+                        posthoc_rec.append(ph)
                         
-                    if resolved_sample_col:
-                        strat = run_stratified_sample_wilcoxon(d, item, combo_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
-                        if strat is not None and not strat.empty:
-                            strat = strat.copy()
-                            strat["item"] = item
-                            strat["group_by"] = f"{g1}+{g2} (combined)"
-                            strat["group_A"] = strat["Group_A"]
-                            strat["group_B"] = strat["Group_B"]
-                            strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
-                            strat["facet"] = None
-                            strat["facet_col"] = g2
-                            strat["facet_name"] = None
-                            stratified_records.append(strat)
+                    # if resolved_sample_col:
+                    #     strat = run_stratified_sample_wilcoxon(d, item, combo_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
+                    #     if strat is not None and not strat.empty:
+                    #         strat = strat.copy()
+                    #         strat["item"] = item
+                    #         strat["group_by"] = f"{g1}+{g2} (combined)"
+                    #         strat["group_A"] = strat["Group_A"]
+                    #         strat["group_B"] = strat["Group_B"]
+                    #         strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
+                    #         strat["facet"] = None
+                    #         strat["facet_col"] = g2
+                    #         strat["facet_name"] = None
+                    #         strat_rec.append(strat)
                 else:
                     desc = compute_nonparametric_descriptives(d, item, combo_col, sample_col=resolved_sample_col, ignore_zeros=ignore_zeros)
                     desc['group_by'] = f"{g1}+{g2} (combined)"
                     desc['facet'] = None
                     desc['facet_col'] = g2
                     desc['facet_name'] = None
-                    desc_records.append(desc)
+                    desc_rec.append(desc)
                     
                     aov, ph = run_welch_games_howell(d, item, combo_col, alpha=alpha, ignore_zeros=ignore_zeros)
                     if aov is not None:
-                        omnibus_records.append({
+                        omni_rec.append({
                             **aov, 
                             "item": item, 
                             "group_by": f"{g1}+{g2} (combined)", 
@@ -573,7 +593,7 @@ def run_group_statistics_pipeline(
                         ph["facet_col"] = g2
                         ph["facet_name"] = np.where(ph["facet_A"] == ph["facet_B"], ph["facet_A"], ph["facet_A"] + " vs " + ph["facet_B"])
                         ph["facet"] = np.where(ph["facet_A"] == ph["facet_B"], f"{g2}=" + ph["facet_A"], f"{g2}=" + ph["facet_A"] + " vs " + f"{g2}=" + ph["facet_B"])
-                        posthoc_records.append(ph)
+                        posthoc_rec.append(ph)
             else:
                 facets = [fval for fval in d[g2].dropna().unique()]
                 for fval in facets:
@@ -588,11 +608,11 @@ def run_group_statistics_pipeline(
                         desc['facet_name'] = fval
                         desc[g2] = fval
                         desc['facet'] = f"{g2}={fval}"
-                        desc_records.append(desc)
+                        desc_rec.append(desc)
                         
                         kw = run_kruskal_wallis(sub, item, g1, ignore_zeros=ignore_zeros)
                         if kw is not None:
-                            omnibus_records.append({
+                            omni_rec.append({
                                 **kw, 
                                 "item": item, 
                                 "group_by": g1, 
@@ -614,22 +634,22 @@ def run_group_statistics_pipeline(
                             ph["facet_name"] = fval
                             ph[g2] = fval
                             ph["facet"] = f"{g2}={fval}"
-                            posthoc_records.append(ph)
+                            posthoc_rec.append(ph)
                             
-                        if resolved_sample_col:
-                            strat = run_stratified_sample_wilcoxon(sub, item, g1, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
-                            if strat is not None and not strat.empty:
-                                strat = strat.copy()
-                                strat["item"] = item
-                                strat["group_by"] = g1
-                                strat["group_A"] = strat["Group_A"]
-                                strat["group_B"] = strat["Group_B"]
-                                strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
-                                strat["facet_col"] = g2
-                                strat["facet_name"] = fval
-                                strat[g2] = fval
-                                strat["facet"] = f"{g2}={fval}"
-                                stratified_records.append(strat)
+                        # if resolved_sample_col:
+                        #     strat = run_stratified_sample_wilcoxon(sub, item, g1, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
+                        #     if strat is not None and not strat.empty:
+                        #         strat = strat.copy()
+                        #         strat["item"] = item
+                        #         strat["group_by"] = g1
+                        #         strat["group_A"] = strat["Group_A"]
+                        #         strat["group_B"] = strat["Group_B"]
+                        #         strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
+                        #         strat["facet_col"] = g2
+                        #         strat["facet_name"] = fval
+                        #         strat[g2] = fval
+                        #         strat["facet"] = f"{g2}={fval}"
+                        #         strat_rec.append(strat)
                     else:
                         desc = compute_nonparametric_descriptives(sub, item, g1, sample_col=resolved_sample_col, ignore_zeros=ignore_zeros)
                         desc['group_by'] = g1
@@ -637,11 +657,11 @@ def run_group_statistics_pipeline(
                         desc['facet_name'] = fval
                         desc[g2] = fval
                         desc['facet'] = f"{g2}={fval}"
-                        desc_records.append(desc)
+                        desc_rec.append(desc)
                         
                         aov, ph = run_welch_games_howell(sub, item, g1, alpha=alpha, ignore_zeros=ignore_zeros)
                         if aov is not None:
-                            omnibus_records.append({
+                            omni_rec.append({
                                 **aov, 
                                 "item": item, 
                                 "group_by": g1, 
@@ -661,10 +681,24 @@ def run_group_statistics_pipeline(
                             ph["facet_name"] = fval
                             ph[g2] = fval
                             ph["facet"] = f"{g2}={fval}"
-                            posthoc_records.append(ph)
+                            posthoc_rec.append(ph)
 
-        if i % 10 == 0 or i == len(valid_metrics):
-            print(f"  Processed {i}/{len(valid_metrics)} features...")
+        return omni_rec, posthoc_rec, desc_rec, strat_rec
+
+    base_cols = list(dict.fromkeys(group_cols + ([resolved_sample_col] if resolved_sample_col else [])))
+    n_jobs = max(1, (os.cpu_count() or 4) - 2)
+    print(f"Running {len(valid_metrics)} features in parallel across {n_jobs} workers...")
+
+    results = Parallel(n_jobs=n_jobs, verbose=10)(
+        delayed(_process_single_feature)(item, d[[item] + base_cols].copy())
+        for item in valid_metrics
+    )
+
+    for omni_rec, posthoc_rec, desc_rec, strat_rec in results:
+        omnibus_records.extend(omni_rec)
+        posthoc_records.extend(posthoc_rec)
+        desc_records.extend(desc_rec)
+        stratified_records.extend(strat_rec)
 
     # Consolidate & Format Result DataFrames
     omnibus_df = pd.DataFrame(omnibus_records) if omnibus_records else pd.DataFrame()
@@ -696,6 +730,8 @@ def run_group_statistics_pipeline(
             posthoc_df["pval_formatted"] = posthoc_df["pval"].apply(format_p_value)
         if "q_fdr_bh" in posthoc_df.columns:
             posthoc_df["q_fdr_bh_formatted"] = posthoc_df["q_fdr_bh"].apply(format_p_value)
+        if "q_fdr_by" in posthoc_df.columns:
+            posthoc_df["q_fdr_by_formatted"] = posthoc_df["q_fdr_by"].apply(format_p_value)
             
         lead_cols = [
             "item", "group_by", "facet_col", "facet_name", "facet",
@@ -703,7 +739,7 @@ def run_group_statistics_pipeline(
             "facet_A", "facet_B",
             "N(A)", "N(B)", 
             "median(A)", "median(B)", "iqr(A)", "iqr(B)", "diff", "pct_diff",
-            "Z", "pval_raw", "q_fdr_bh", "q_fdr_bh_formatted", "significance", 
+            "Z", "pval_raw", "q_fdr_bh", "q_fdr_bh_formatted", "q_fdr_by", "q_fdr_by_formatted", "significance", 
             "is_significant", "cliffs_delta", "delta_95_ci", "effect_size_magnitude", 
             "is_biologically_significant", "mean(A)", "mean(B)", "cohen_d", "hedges_g"
         ]
@@ -813,6 +849,8 @@ def main():
         df = pd.read_csv(data_path)
     else:
         raise ValueError(f"Unsupported file format '{ext}'.")
+
+        
 
     run_group_statistics_pipeline(
         df=df,
