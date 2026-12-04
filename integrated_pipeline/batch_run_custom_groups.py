@@ -31,7 +31,11 @@ from calculate_group_statistics import (
 )
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 BASE_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\HSI_data\HSI_SAM_statistics_output"
+=======
+BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
+>>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
 =======
 BASE_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/AF_FTU_statistics_output"
 >>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
@@ -152,6 +156,7 @@ JOBS = [
         "clean_col": "lineage_top1"
     },
 <<<<<<< HEAD
+<<<<<<< HEAD
         {
         "name": "Group_global",
         "group_cols": ["group"],
@@ -177,6 +182,11 @@ JOBS = [
     #     "folder_name": "Region_Label_statistics_output",
     #     "clean_col": "Region"
     # }
+=======
+    
+
+
+>>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
 =======
     
 
@@ -216,6 +226,7 @@ def main():
     print("=" * 90)
 
 <<<<<<< HEAD
+<<<<<<< HEAD
     # 1. Wait for current run to finish
     wait_for_process(WAIT_PID)
 
@@ -223,6 +234,9 @@ def main():
     time.sleep(3)
 
     DEFAULT_DATA_PATH = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\HSI_data\data_processed_srs_outputs\hsi_images_roi_metrics.parquet"
+=======
+    DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/af_ftu-gradient-analysis_output/enriched_rois-k5.parquet"
+>>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
 =======
     DEFAULT_DATA_PATH = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/af_ftu-gradient-analysis_output/enriched_rois-k5.parquet"
 >>>>>>> 34417b92ceedbb9d62793544f74f591a469a547b
