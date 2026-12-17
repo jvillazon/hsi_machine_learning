@@ -67,16 +67,16 @@ CONFIG = {
     'input_path': input_path,              # Directory or single image path
     'image_path': input_path,              # Backwards compatibility alias
     'output_dir': output_dir,              # Base output folder (None = beside input images)
-    'output_folder_suffix': '_output',     # Suffix appended to image name for its folder
+    'output_folder_suffix': '_output_12_9',     # Suffix appended to image name for its folder
     # 'pixel_size_um': 0.4971845,
     'pixel_size_um': 0.65,
-    'map_type': 'propagated_diameter_um',  # 'propagated_diameter_um', 'skeleton_diameter_um', 'diameter_um', 'distance_um'
+    'map_type': 'skeleton_diameter_um',  # 'propagated_diameter_um', 'skeleton_diameter_um', 'diameter_um', 'distance_um'
     'tophat_radius_um': None,              
     'auto_scale_from_thickness': True,     # Automatically calibrate sigma_gradient and sigma_tensor to fiber width
     'sigma_gradient': 0.5,                 # Fallback inner scale in microns (if auto_scale is False)
     'sigma_tensor': 2.0,                   # Fallback outer scale in microns (if auto_scale is False)
     'threshold_method': 'percentile',
-    'threshold_value': 10,
+    'threshold_value': 5,
     'plot_images': True,
     'export_config_only': False,           # If True, exports config JSON and exits immediately without running pipeline
     # Preferential orientation vector map settings
@@ -454,14 +454,15 @@ def compute_structure_tensor(
     output_dir=None,
     coherence_file_name=None,
     orientation_file_name=None,
-    return_metrics=False
+    return_metrics=False,
+    collagen_mask=None
 ):
     """
     Compute fiber orientation and anisotropy using structure tensor method.
     This is the mathematical foundation of OrientationJ.
     
     Args:
-        image (ndarray): Input grayscale image of collagen fibers
+        image (ndarray): Input grayscale image of collagen fibers (continuous intensity recommended)
         sigma_gradient (float): Gaussian differentiation scale in pixels
         sigma_tensor (float): Gaussian integration scale in pixels
         linear_coherence (bool): If True, use standard OrientationJ definition (C).
@@ -469,22 +470,36 @@ def compute_structure_tensor(
         output_dir (str): Folder to save output maps
         coherence_file_name (str): Filename for saved coherence TIF
         orientation_file_name (str): Filename for saved orientation TIF
-        return_metrics (bool): If True, returns (image, orientation, coherence, metrics).
-                               If False, returns (image, orientation, coherence).
+        return_metrics (bool): If True, returns (masked_image, orientation, coherence, metrics).
+                               If False, returns (masked_image, orientation, coherence).
+        collagen_mask (ndarray, optional): Boolean/binary foreground mask restricting output
+                                           coherence and orientation to separated collagen pixels
+                                           while computing gradients on continuous grayscale `image`.
         
     Returns:
-        tuple: (image, orientation, coherence) [and metrics dict if return_metrics=True]
+        tuple: (masked_image, orientation, coherence) [and metrics dict if return_metrics=True]
     """
 
-    image_tup, ds = _auto_downsample_2d(image, max_pixels=120000000)
-    image = image_tup[0]
-    # Normalize to 0-1 in float32 to keep memory bounded on large images.
+    if collagen_mask is not None:
+        (image, collagen_mask), ds = _auto_downsample_2d(image, collagen_mask, max_pixels=120000000)
+        collagen_mask = collagen_mask > 0
+    else:
+        (image,), ds = _auto_downsample_2d(image, max_pixels=120000000)
+
+    if ds > 1:
+        sigma_gradient = float(sigma_gradient) / float(ds)
+        sigma_tensor = float(sigma_tensor) / float(ds)
+        print(f"Downsampled by {ds}x; adjusted scales to sigma_gradient={sigma_gradient:.2f} px, sigma_tensor={sigma_tensor:.2f} px")
+
+    # Normalize continuous grayscale intensity to 0-1 in float32 to keep memory bounded on large images.
     image = image.astype(np.float32, copy=False)
-    if image.max() > 1.0:
-        image = (image - image.min()) / (image.max() - image.min() + 1e-8)
-    
-    collagen_mask = image > 0
-    print(f"Image range: [{image.min():.3f}, {image.max():.3f}]")
+    img_min, img_max = float(image.min()), float(image.max())
+    if img_max > img_min and (img_max > 1.0 or img_min < 0.0):
+        image = (image - img_min) / (img_max - img_min + 1e-8)
+
+    if collagen_mask is None:
+        collagen_mask = image > 0
+    print(f"Image range: [{image.min():.3f}, {image.max():.3f}] | Collagen mask pixels: {int(np.count_nonzero(collagen_mask)):,}")
     
     # Step 1: Compute gradients using analytical Gaussian derivatives
     # Exact continuous scale-space derivatives: order=[0, 1] for d/dx, [1, 0] for d/dy
@@ -545,8 +560,8 @@ def compute_structure_tensor(
         # Squared anisotropy
         coherence[valid] = np.square(diff / denominator[valid]).astype(np.float32)
     
-    # Explicitly ensure background pixels are 0.0
-    coherence = np.where(collagen_mask, coherence, 0.0).astype(np.float32)
+    # Explicitly ensure background pixels are 0.0 and clamp float32 rounding strictly to [0.0, 1.0]
+    coherence = np.where(collagen_mask, np.clip(coherence, 0.0, 1.0), 0.0).astype(np.float32)
     
     # Step 6: Orientation from eigenvector of largest eigenvalue
     # Rotate by 90 degrees = pi/2 to obtain fiber direction (perpendicular to gradient)
@@ -605,9 +620,10 @@ def compute_structure_tensor(
         else:
             print("Save cancelled: No output directory selected.")
             
+    masked_image = np.where(collagen_mask, image, 0.0).astype(np.float32)
     if return_metrics:
-        return image, orientation, coherence, metrics
-    return image, orientation, coherence
+        return masked_image, orientation, coherence, metrics
+    return masked_image, orientation, coherence
 
 def visualize_orientation_heatmap(image, orientation, coherence=None, coherence_threshold=0.1, 
                                   filename_png="orientation_heatmap_viz.png", 
@@ -1061,6 +1077,10 @@ def visualize_threshold_efficacy(raw_image, binary_mask, threshold_val=None, met
     4. Log-scale Pixel Intensity Histogram with the threshold cut-off marked
     """
     (raw_ds, mask_ds), _ = _auto_downsample_2d(raw_image, binary_mask, max_pixels=10_000_000)
+    if raw_ds.shape[:2] != mask_ds.shape[:2]:
+        row_idx = np.linspace(0, raw_ds.shape[0] - 1, mask_ds.shape[0]).astype(int)
+        col_idx = np.linspace(0, raw_ds.shape[1] - 1, mask_ds.shape[1]).astype(int)
+        raw_ds = raw_ds[np.ix_(row_idx, col_idx)]
     
     total_px = raw_ds.size
     fg_px = int(np.count_nonzero(mask_ds))
@@ -1257,15 +1277,17 @@ def process_single_image(image_path, output_dir=None, config=None):
         sigma_grad_px = current_config.get('sigma_gradient', 0.5) / pixel_size_um
         sigma_tensor_px = current_config.get('sigma_tensor', 2.0) / pixel_size_um
         
-    # 3. Compute structure tensor and coherence of collagen signal
+    # 3. Compute structure tensor and coherence on continuous raw_image, masked by separated collagen binary mask
+    binary_mask = image
     image, orientation, coherence = compute_structure_tensor(
-        image,
+        raw_image,
         sigma_gradient=sigma_grad_px,
         sigma_tensor=sigma_tensor_px,
         linear_coherence=True,
         coherence_file_name=f'col_coherence.tif',
         orientation_file_name=f'col_orientation.tif',
-        output_dir=file_output_dir
+        output_dir=file_output_dir,
+        collagen_mask=binary_mask
     )
     
     elapsed = time.time() - start_time
@@ -1279,7 +1301,7 @@ def process_single_image(image_path, output_dir=None, config=None):
         print("\nCreating threshold efficacy diagnostic plot...")
         visualize_threshold_efficacy(
             raw_image=raw_image,
-            binary_mask=image,
+            binary_mask=binary_mask,
             threshold_val=threshold_val,
             method_name=threshold_method,
             filename_png=os.path.join(file_output_dir, "threshold_efficacy_viz.png")
@@ -1333,8 +1355,8 @@ def process_single_image(image_path, output_dir=None, config=None):
         config_to_save['threshold_stats'] = {
             'method': threshold_method,
             'threshold_value': float(threshold_val),
-            'foreground_pixels': int(np.count_nonzero(image)),
-            'foreground_pct': round(float((np.count_nonzero(image) / image.size) * 100), 2)
+            'foreground_pixels': int(np.count_nonzero(binary_mask)),
+            'foreground_pct': round(float((np.count_nonzero(binary_mask) / binary_mask.size) * 100), 2)
         }
     config_to_save['calculated_scales'] = {
         'sigma_gradient_px': round(float(sigma_grad_px), 3),
@@ -1347,7 +1369,7 @@ def process_single_image(image_path, output_dir=None, config=None):
     print(f"All plots and figures saved to: {file_output_dir}")
     
     # Memory cleanup for large batch processing
-    del image, raw_image, orientation, coherence, distance_um_map
+    del image, binary_mask, raw_image, orientation, coherence, distance_um_map
     plt.close('all')
     gc.collect()
     

@@ -50,3 +50,4 @@ sk_classifier/configs/kidney_clusters.json
 sk_classifier/configs/kidney_ftu.json
 sk_classifier/configs/kidney_maldi.json
 */plots/*
+/integrated_pipeline/test.ipnyb

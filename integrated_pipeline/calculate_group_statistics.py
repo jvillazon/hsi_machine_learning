@@ -92,9 +92,8 @@ EXCLUDE_COLS = [
     "umap_1", "umap_2", "UMAP_1", "UMAP_2",
     "pixel_size_um", "Pixel_Size_um", "FOV_Number", "Instance_Label",
     "nearest_spot_id", "Anatomical_Tier", "spatial_cm_coordinate", "distance_to_cortex_px",
-    "distance_to_cortex_um", "lateral_disp_to_spine_px", "lateral_disp_to_spine_um", "nearest_spot_dist", "lineage_spot_pct", "lineage_top1_pct", "global_top1_pct"
-
-
+    "distance_to_cortex_um", "lateral_disp_to_spine_px", "lateral_disp_to_spine_um", "nearest_spot_dist", "lineage_spot_pct", "lineage_top1_pct", "global_top1_pct",
+    "Region_Index", "Distance_um", "Radius_um", "N_Vertices", "Lineage_Instance_ID", "Dominant_Region", "Compartment"
 ]
 
 
@@ -381,6 +380,7 @@ def run_group_statistics_pipeline(
 
     d = df.copy()
     
+    # Comment out to preserve all (Region, Label) neighborhood combinations without a 5% cutoff:
     # if 'Label' in d.columns and 'Region' in d.columns:
     #     unit_size = d.groupby('Label')['Label'].transform('count')
     #     unit_group_size = d.groupby(['Region', 'Label'])['Label'].transform('count')
@@ -461,20 +461,20 @@ def run_group_statistics_pipeline(
                     ph["facet_name"] = None
                     posthoc_rec.append(ph)
                     
-                # # 4. Stratified Wilcoxon across Sample ID
-                # if resolved_sample_col:
-                #     strat = run_stratified_sample_wilcoxon(d, item, g_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
-                #     if strat is not None and not strat.empty:
-                #         strat = strat.copy()
-                #         strat["item"] = item
-                #         strat["group_by"] = g_col
-                #         strat["group_A"] = strat["Group_A"]
-                #         strat["group_B"] = strat["Group_B"]
-                #         strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
-                #         strat["facet"] = None
-                #         strat["facet_col"] = None
-                #         strat["facet_name"] = None
-                #         strat_rec.append(strat)
+                # 4. Stratified Wilcoxon across Sample ID
+                if resolved_sample_col:
+                    strat = run_stratified_sample_wilcoxon(d, item, g_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
+                    if strat is not None and not strat.empty:
+                        strat = strat.copy()
+                        strat["item"] = item
+                        strat["group_by"] = g_col
+                        strat["group_A"] = strat["Group_A"]
+                        strat["group_B"] = strat["Group_B"]
+                        strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
+                        strat["facet"] = None
+                        strat["facet_col"] = None
+                        strat["facet_name"] = None
+                        strat_rec.append(strat)
             else:
                 # Legacy parametric mode
                 desc = compute_nonparametric_descriptives(d, item, g_col, sample_col=resolved_sample_col, ignore_zeros=ignore_zeros)
@@ -548,19 +548,19 @@ def run_group_statistics_pipeline(
                         ph["facet"] = np.where(ph["facet_A"] == ph["facet_B"], f"{g2}=" + ph["facet_A"], f"{g2}=" + ph["facet_A"] + " vs " + f"{g2}=" + ph["facet_B"])
                         posthoc_rec.append(ph)
                         
-                    # if resolved_sample_col:
-                    #     strat = run_stratified_sample_wilcoxon(d, item, combo_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
-                    #     if strat is not None and not strat.empty:
-                    #         strat = strat.copy()
-                    #         strat["item"] = item
-                    #         strat["group_by"] = f"{g1}+{g2} (combined)"
-                    #         strat["group_A"] = strat["Group_A"]
-                    #         strat["group_B"] = strat["Group_B"]
-                    #         strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
-                    #         strat["facet"] = None
-                    #         strat["facet_col"] = g2
-                    #         strat["facet_name"] = None
-                    #         strat_rec.append(strat)
+                    if resolved_sample_col:
+                        strat = run_stratified_sample_wilcoxon(d, item, combo_col, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
+                        if strat is not None and not strat.empty:
+                            strat = strat.copy()
+                            strat["item"] = item
+                            strat["group_by"] = f"{g1}+{g2} (combined)"
+                            strat["group_A"] = strat["Group_A"]
+                            strat["group_B"] = strat["Group_B"]
+                            strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
+                            strat["facet"] = None
+                            strat["facet_col"] = g2
+                            strat["facet_name"] = None
+                            strat_rec.append(strat)
                 else:
                     desc = compute_nonparametric_descriptives(d, item, combo_col, sample_col=resolved_sample_col, ignore_zeros=ignore_zeros)
                     desc['group_by'] = f"{g1}+{g2} (combined)"
@@ -636,20 +636,20 @@ def run_group_statistics_pipeline(
                             ph["facet"] = f"{g2}={fval}"
                             posthoc_rec.append(ph)
                             
-                        # if resolved_sample_col:
-                        #     strat = run_stratified_sample_wilcoxon(sub, item, g1, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
-                        #     if strat is not None and not strat.empty:
-                        #         strat = strat.copy()
-                        #         strat["item"] = item
-                        #         strat["group_by"] = g1
-                        #         strat["group_A"] = strat["Group_A"]
-                        #         strat["group_B"] = strat["Group_B"]
-                        #         strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
-                        #         strat["facet_col"] = g2
-                        #         strat["facet_name"] = fval
-                        #         strat[g2] = fval
-                        #         strat["facet"] = f"{g2}={fval}"
-                        #         strat_rec.append(strat)
+                        if resolved_sample_col:
+                            strat = run_stratified_sample_wilcoxon(sub, item, g1, resolved_sample_col, alpha=alpha, ignore_zeros=ignore_zeros)
+                            if strat is not None and not strat.empty:
+                                strat = strat.copy()
+                                strat["item"] = item
+                                strat["group_by"] = g1
+                                strat["group_A"] = strat["Group_A"]
+                                strat["group_B"] = strat["Group_B"]
+                                strat["comparison"] = strat["Group_A"].astype(str) + " vs " + strat["Group_B"].astype(str)
+                                strat["facet_col"] = g2
+                                strat["facet_name"] = fval
+                                strat[g2] = fval
+                                strat["facet"] = f"{g2}={fval}"
+                                strat_rec.append(strat)
                     else:
                         desc = compute_nonparametric_descriptives(sub, item, g1, sample_col=resolved_sample_col, ignore_zeros=ignore_zeros)
                         desc['group_by'] = g1

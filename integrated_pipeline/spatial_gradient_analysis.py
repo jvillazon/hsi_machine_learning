@@ -53,8 +53,8 @@ import seaborn as sns
 # 1. CONFIGURATION
 # ==============================================================================
 
-DEFAULT_INPUT_PARQUET = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/WSI_data/Dataset_Root/rois-FIB-DN-ftu-glom-all/rois-CODEX-merged_filtered_processed.parquet"
-DEFAULT_OUTPUT_DIR = r"/Users/jorgevillazon/Library/CloudStorage/OneDrive-UCSanDiego/integrated_pipeline/WSI_data/gradient-analysis_output-final_processed"
+DEFAULT_INPUT_PARQUET = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\gradient-analysis_output-final_processed\enriched_cells_rois-k5_processed_12_09_26.parquet"
+DEFAULT_OUTPUT_DIR = r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\gradient-analysis_output-FINAL-12_10"
 
 REGION_ORDER = [
     'outer cortex',
@@ -99,7 +99,10 @@ EXCLUDE_COLUMNS = [
     "FTU instance", "Region_Index", "glom", "Glom", "cluster_group_pct",
     "Unnamed: 0", "ROI Inst", "Label", "Sample ID", "Sample_ID",
     "tissue_id", "condition", "unit", "group", "grouping", "Image_Name",
-    "UID", "Vertices_JSON", "Region", "VISIUM_cell_identity", "FIB", "VISIUM_cell_state", "FTU", "pixel_size_um"
+    "UID", "Vertices_JSON", "Region", "VISIUM_cell_identity", "FIB", "VISIUM_cell_state", "FTU", "pixel_size_um",
+    "nearest_spot_id", "nearest_spot_dist", "lineage_spot_pct", "lineage_top1_pct", "global_top1_pct",
+    "spatial_cm_coordinate", "distance_to_cortex_px", "distance_to_cortex_um",
+    "lateral_disp_to_spine_px", "lateral_disp_to_spine_um"
 ]
 
 
@@ -625,27 +628,26 @@ def generic_spatial_gradient_summary(
     counterpart_values: Optional[Union[str, List[str]]] = None,
     metric_pattern: Optional[Union[str, List[str]]] = None,
     feature_cols: Optional[List[str]] = None,
-    min_valid: int = 30,
+    min_valid: int = 3,
     alpha: float = 0.05,
     use_fdr: bool = True,
-    min_abs_rho: float = 0.30,
+    strong_rho_threshold: float = 0.30,
     majority_threshold: float = 0.80,
+    min_samples_for_replication: int = 2,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Filter projected rows and run the per-sample spatial gradient screen.
-
-    Returns ``(summary, detail, deviating)``. Summary rows aggregate feature
-    results across biological samples, detail contains every sample-feature
-    test, and deviating contains weak, nonsignificant, or discordant tests.
     """
     if target_col not in df.columns:
         raise ValueError(f"Target column '{target_col}' was not found.")
     if counterpart_col is not None and counterpart_col not in df.columns:
         raise ValueError(f"Counterpart column '{counterpart_col}' was not found.")
+    if min_valid <= 2:
+        raise ValueError("min_valid must be > 2.")
     if not 0 < majority_threshold <= 1:
         raise ValueError("majority_threshold must be in (0, 1]")
-    if min_abs_rho < 0:
-        raise ValueError("min_abs_rho must be non-negative")
+    if strong_rho_threshold < 0:
+        raise ValueError("strong_rho_threshold must be non-negative")
     if not 0 < alpha <= 1:
         raise ValueError("alpha must be in (0, 1]")
 
@@ -689,10 +691,7 @@ def generic_spatial_gradient_summary(
                 for value in df[counterpart_col].dropna().unique()
             }
         else:
-            counterpart_lookup = {
-                norm(value): str(value)
-                for value in counterpart_values
-            }
+            counterpart_lookup = {norm(value): str(value) for value in counterpart_values}
     else:
         counterpart_lookup = {None: None}
 
@@ -740,8 +739,14 @@ def generic_spatial_gradient_summary(
         detail['p_value_for_direction'].notna()
         & detail['p_value_for_direction'].lt(alpha)
     )
-    detail['is_strong'] = detail['spearman_rho'].abs().ge(min_abs_rho)
-    detail['qualifies'] = detail['is_significant'] & detail['is_strong']
+    detail['is_strong'] = detail['spearman_rho'].abs().ge(strong_rho_threshold)
+    detail['strength_tier'] = np.where(
+        ~detail['is_significant'],
+        'not_significant',
+        np.where(detail['is_strong'], 'strong_significant', 'weak_significant'),
+    )
+    # Qualification now requires statistical significance (no |rho| exclusion)
+    detail['qualifies'] = detail['is_significant']
 
     summary_rows = []
     grouping_columns = [
@@ -763,7 +768,7 @@ def generic_spatial_gradient_summary(
         fraction_positive = n_positive / n_samples
         fraction_negative = n_negative / n_samples
         fraction_significant = float(group['is_significant'].mean())
-        fraction_strong = float(group['is_strong'].mean())
+        fraction_strong_and_sig = float((group['is_significant'] & group['is_strong']).mean())
 
         if fraction_positive >= majority_threshold:
             majority_direction = 'increases_toward_medulla'
@@ -772,25 +777,42 @@ def generic_spatial_gradient_summary(
         else:
             majority_direction = 'mixed_or_discordant'
 
-        qualifies = (
+        sig_and_concordant = (
             fraction_significant >= majority_threshold
-            and fraction_strong >= majority_threshold
             and majority_direction != 'mixed_or_discordant'
         )
+        is_single_sample = n_samples < min_samples_for_replication
+
+        if not sig_and_concordant:
+            replication_status = 'not_significant_or_discordant'
+            strength_tier = 'none'
+        elif is_single_sample:
+            replication_status = 'single_sample_significant'
+            strength_tier = (
+                'strong' if fraction_strong_and_sig >= majority_threshold else 'weak_or_mixed'
+            )
+        else:
+            replication_status = 'replicated_significant'
+            strength_tier = (
+                'strong' if fraction_strong_and_sig >= majority_threshold else 'weak_or_mixed'
+            )
 
         key_values = dict(zip(grouping_columns, keys))
         summary_rows.append({
             **key_values,
             'n_samples': n_samples,
+            'is_single_sample': is_single_sample,
             'mean_spearman_rho': float(rho.mean()),
             'mean_absolute_spearman_rho': float(rho.abs().mean()),
             'fraction_positive': fraction_positive,
             'fraction_negative': fraction_negative,
             'fraction_significant': fraction_significant,
-            'fraction_strong': fraction_strong,
+            'fraction_strong_and_sig': fraction_strong_and_sig,
             'direction_concordance': max(fraction_positive, fraction_negative),
             'majority_direction': majority_direction,
-            'qualifies': qualifies,
+            'replication_status': replication_status,
+            'strength_tier': strength_tier,
+            'qualifies': sig_and_concordant and not is_single_sample,
             'chemical_tag': classify_chemical_feature(str(keys[-1])),
         })
 
@@ -802,9 +824,10 @@ def generic_spatial_gradient_summary(
                 'target_value',
                 'counterpart_column',
                 'counterpart_value',
+                'replication_status',
                 'mean_absolute_spearman_rho',
             ],
-            ascending=[True, True, True, True, False],
+            ascending=[True, True, True, True, True, False],
             na_position='last',
         ).reset_index(drop=True)
 
@@ -822,10 +845,7 @@ def generic_spatial_gradient_summary(
         'Sample_ID',
     ]
     detail = detail.sort_values(sort_columns, na_position='last').reset_index(drop=True)
-    deviating = deviating.sort_values(
-        sort_columns,
-        na_position='last',
-    ).reset_index(drop=True)
+    deviating = deviating.sort_values(sort_columns, na_position='last').reset_index(drop=True)
 
     return summary, detail, deviating
 
@@ -1338,27 +1358,29 @@ def screen_ftu_trajectory(
     min_instances: int = 4,
     coord_col: str = "spatial_cm_coordinate",
     return_per_sample: bool = False,
+    target_col: str = "Label",
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]]:
     """
-    Universal FTU Spatial Trajectory Engine.
+    Direct Row-Level ROI / Cell Spatial Trajectory Engine.
 
-    Handles both:
-      1. Assay 1 (AF FTU Masks / ROIs): pre-segmented ROIs (identified by 'Label').
-      2. Assay 2 (CODEX Single Cells / FTU Instances): segmented single cells
-         (automatically aggregated to FTU-instance medians).
+    Screens individual pre-segmented ROIs or single-cell observations directly
+    by ``target_col`` (default ``'Label'``) without aggregating across
+    ``'FTU instance'`` medians.
 
     Supports:
-      - Single-sample evaluation: pass sample_filter='S21-K21_198_3' to screen a single
+      - Direct row-level evaluation across CODEX single-cell clusters (``Cluster1``..``Cluster26``)
+        and AF FTU ROIs (``Glom``, ``PT``, ``TAL``, ``CD``, ``DCT``) without needing to drop
+        ``'FTU instance'`` beforehand.
+      - Single-sample evaluation: pass ``sample_filter='S21-K21_198_3'`` to screen a single
         replicate (preserving single-sample features like Redox).
-      - Multi-sample concordance: pass sample_filter=None to evaluate all samples
+      - Multi-sample concordance: pass ``sample_filter=None`` to evaluate all samples
         independently (without coordinate pooling), computing replicate direction
         concordance, per-sample BY-FDR adjustments, and sample-weighted meta-statistics (Stouffer's meta-Z).
-      - Optional counterpart contrast: include_counterparts=False by default to keep
-        focus strictly on the target FTU trajectory.
-      - match_counterparts: 'coordinate_bounds' (default, matches target continuous depth interval),
-        'tier' (matches target anatomical tiers), 'both' (intersection), or 'none' (whole tissue).
-      - Tracks observation counts for both instances/segments and constituent single cells.
-      - return_per_sample: if True, returns a tuple of (concordance_df, per_sample_dfs_dict).
+      - Optional counterpart contrast: ``include_counterparts=False`` by default to keep
+        focus strictly on the target trajectory.
+      - ``match_counterparts``: ``'coordinate_bounds'`` (default, matches target continuous depth interval),
+        ``'tier'`` (matches target anatomical tiers), ``'both'`` (intersection), or ``'none'`` (whole tissue).
+      - ``return_per_sample``: if True, returns ``(concordance_df, per_sample_dfs_dict)``.
 
     Returns
     -------
@@ -1366,55 +1388,28 @@ def screen_ftu_trajectory(
         Ranked trajectory results with effect sizes, p-values, BY-FDR q-values,
         sample size counts, and per-sample evaluations.
     """
-    # 1. Detect assay type: Single-cell CODEX vs Pre-segmented AF ROIs
-    has_instance = 'FTU instance' in df.columns and 'FTU' in df.columns
-    target_col = 'FTU' if has_instance else 'Label'
-
     if target_col not in df.columns:
         raise ValueError(f"DataFrame must contain '{target_col}' column.")
     if coord_col not in df.columns:
         raise ValueError(f"DataFrame must contain '{coord_col}' column.")
 
-    clean_df = df[df[target_col].replace(r'^\s*$', np.nan, regex=True).notna()].copy()
+    inst_df = df[df[target_col].replace(r'^\s*$', np.nan, regex=True).notna()].copy()
     if sample_filter is not None:
         samples = [sample_filter] if isinstance(sample_filter, str) else list(sample_filter)
-        clean_df = clean_df[clean_df['Sample_ID'].isin(samples)].copy()
+        inst_df = inst_df[inst_df['Sample_ID'].isin(samples)].copy()
 
-    if clean_df.empty:
-        return pd.DataFrame()
+    if inst_df.empty:
+        return (pd.DataFrame(), {}) if return_per_sample else pd.DataFrame()
 
-    group_keys = (
-        ['Sample_ID', target_col, 'FTU instance']
-        if has_instance
-        else ['Sample_ID', target_col]
-    )
-    cols_to_exclude = [
-        'ROI_Number', 'ROI_instance', 'Centroid_X', 'Centroid_Y', 'Area_px',
-        'Image_Width', 'Image_Height', 'pixel_size_um',
-        'lateral_disp_to_spine_px', 'lateral_disp_to_spine_um',
-        'Anatomical_Tier', 'distance_to_cortex_px', 'distance_to_cortex_um', 'slice_index',
-        coord_col
-    ] + group_keys
+    cols_to_exclude = set(EXCLUDE_COLUMNS) | {
+        'Anatomical_Tier', 'FOV_Number', '__index_level_0__',
+        coord_col, tier_col, target_col,
+    }
 
     feature_cols = [
-        c for c in clean_df.select_dtypes(include=[np.number]).columns
+        c for c in inst_df.select_dtypes(include=[np.number]).columns
         if c not in cols_to_exclude
     ]
-
-    # Aggregate single cells to FTU instances if Assay 2
-    if has_instance:
-        cols_to_agg = feature_cols + [coord_col]
-        inst_df = clean_df.groupby(group_keys)[cols_to_agg].median().reset_index()
-        cell_counts = clean_df.groupby(group_keys).size().rename('n_cells').reset_index()
-        inst_df = pd.merge(inst_df, cell_counts, on=group_keys, how='left')
-        if tier_col in clean_df.columns:
-            tier_agg = clean_df.groupby(group_keys)[tier_col].agg(
-                lambda s: s.mode()[0] if not s.empty else s.iloc[0]
-            ).reset_index()
-            inst_df[tier_col] = tier_agg[tier_col]
-    else:
-        inst_df = clean_df.copy()
-        inst_df['n_cells'] = 1
 
     unique_samples = [s for s in inst_df['Sample_ID'].dropna().unique()]
 
@@ -1469,15 +1464,12 @@ def screen_ftu_trajectory(
             if not np.isfinite(r):
                 continue
 
-            t_sub_idx = s_df[t_mask].index[m_t]
-            n_t_cells = int(s_df.loc[t_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_t
-
             rec = {
                 'feature': feat,
                 'Sample_ID': s_id,
                 'target': str(target),
                 'n_target_instances': n_t,
-                'n_target_cells': n_t_cells,
+                'n_target_cells': n_t,
                 'n_instances': n_t,
                 'spearman_rho': float(r),
                 'p_value': float(p),
@@ -1505,11 +1497,8 @@ def screen_ftu_trajectory(
                     u_stat, _ = stats.mannwhitneyu(y_t[m_t], y_c[m_c], alternative='two-sided')
                     cliffs_d = (2.0 * u_stat) / (n_t * n_c) - 1.0
 
-                    c_sub_idx = s_df[c_mask].index[m_c]
-                    n_c_cells = int(s_df.loc[c_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_c
-
                     rec['n_counterpart_instances'] = n_c
-                    rec['n_counterpart_cells'] = n_c_cells
+                    rec['n_counterpart_cells'] = n_c
                     rec['counterpart_spatial_mode'] = match_counterparts
                     rec['rho_counterpart'] = float(r_c)
                     rec['pval_counterpart'] = float(p_c)
@@ -1581,12 +1570,9 @@ def screen_ftu_trajectory(
             if not np.isfinite(r):
                 continue
 
-            t_sub_idx = s_df[t_mask].index[m_t]
-            n_t_cells = int(s_df.loc[t_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_t
-
             s_entry = {
                 'n': n_t,
-                'n_cells': n_t_cells,
+                'n_cells': n_t,
                 'rho': float(r),
                 'pval': float(p),
             }
@@ -1608,11 +1594,8 @@ def screen_ftu_trajectory(
                     u_stat, _ = stats.mannwhitneyu(y_t[m_t], y_c[m_c], alternative='two-sided')
                     cliffs_d = (2.0 * u_stat) / (n_t * n_c) - 1.0
 
-                    c_sub_idx = s_df[c_mask].index[m_c]
-                    n_c_cells = int(s_df.loc[c_sub_idx, 'n_cells'].sum()) if 'n_cells' in s_df.columns else n_c
-
                     s_entry['n_c'] = n_c
-                    s_entry['n_c_cells'] = n_c_cells
+                    s_entry['n_c_cells'] = n_c
                     s_entry['rho_c'] = float(r_c)
                     s_entry['pval_c'] = float(p_c)
                     s_entry['delta_rho'] = float(r - r_c)
@@ -1902,7 +1885,8 @@ def draw_tapered_gradient_spine(
     # Draw micro-segments with smoothly expanding line width (thin -> thick)
     n_segs = len(interp_x) - 1
     for i in range(n_segs):
-        frac = i / max(1, n_segs - 1)
+        # frac = i / max(1, n_segs - 1)
+        frac = 1
         lw = min_lw + frac * (max_lw - min_lw)
         ax.plot(
             [interp_x[i], interp_x[i + 1]], [interp_y[i], interp_y[i + 1]],
@@ -2990,10 +2974,16 @@ def main():
     )
     parser.add_argument("--input", type=str, default=DEFAULT_INPUT_PARQUET, help="Path to input processed parquet")
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR, help="Output directory")
-    parser.add_argument("--no-robust", action="store_true", help="Disable per-sample robust scaling")
-    parser.add_argument("--skip-plots", action="store_true", help="Skip generating visualization figures")
+    parser.add_argument(
+        "--no-robust",
+        dest="normalize_robust",
+        action="store_true",
+        default=False,
+        help="Disable per-sample robust scaling",
+    )
+    parser.add_argument("--skip-plots", action="store_false", default=False, help="Skip generating visualization figures")
     parser.add_argument("--pixel-size-um", type=float, default=0.65, help="Physical pixel resolution in µm/px (default: 0.65)")
-    parser.add_argument("--min-valid-cells", type=int, default=30, help="Minimum cells for a sample-feature correlation")
+    parser.add_argument("--min-valid-cells", type=int, default=2, help="Minimum cells for a sample-feature correlation")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -3016,7 +3006,7 @@ def main():
         print(f"Added pixel_size_um={args.pixel_size_um} from --pixel-size-um")
 
     # Step 1 & 2: Dataset Preparation & Spatial Axis Modeling
-    df_prep, features = prepare_gradient_dataset(df_raw, normalize_robust=not args.no_robust)
+    df_prep, features = prepare_gradient_dataset(df_raw, normalize_robust=args.normalize_robust)
     print(f"Features for screening: {len(features)}")
 
     print("\nComputing spatial centers of mass and 1D continuous backbone coordinates...")
@@ -3042,9 +3032,9 @@ def main():
 
     df_proj.to_csv(cells_csv_out, index=False)
 
-    uid_report = validate_uids(df_raw, df_proj)
+    uid_report = validate_uids(df_prep, df_proj)
     if uid_report["status"] != "match":
-        print(f"UID validation report: {uid_report['status']}")
+        print(f"UID validation report after NaN removal: {uid_report['status']}")
         print(json.dumps(uid_report, indent=2))
     else:
         print("UID validation report: match")
@@ -3056,7 +3046,7 @@ def main():
         "parameters": {
             "input": str(Path(args.input).resolve()),
             "output_dir": str(out_dir.resolve()),
-            "normalize_robust": not args.no_robust,
+            "normalize_robust": args.normalize_robust,
             "skip_plots": args.skip_plots,
             "pixel_size_um_argument": args.pixel_size_um,
             "min_valid_cells": args.min_valid_cells,

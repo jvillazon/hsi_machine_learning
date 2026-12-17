@@ -2,35 +2,27 @@
 """
 image_masking_updated.py
 ========================
-3D mask instance extractor and multi-scale geometry-dilated image quantifier.
+Multi-scale geometry-dilated ROI quantifier.
 
- Core Architecture:
-1. Mask Extraction (FastMaskExtractor):
-   - Streams 2D/3D OME-TIFF binary masks slice-by-slice.
-   - Extracts external contours and simplified polygon vertices via OpenCV.
-
-2. Multi-Scale Quantification (GeometryQuantifier):
-   - Converts physical dilation distances (in micrometers) to ROI coordinate pixels
-     using the ROI table's pixel resolution (`dilation_px = int(dilation_um / resolution)`),
-     defaulting to a resolution of 1.0 when not specified in the table or configuration.
-   - Supports two image alignment modes:
-     * 'aligned': Value image shares the same coordinate grid as the ROI polygons.
-       All ROIs are rasterized onto a shared 2D label canvas once per sample and
-       expanded via Voronoi Euclidean distance transform (cached per unique dilation
-       radius) to prevent neighboring ROIs from overwriting one another.
-     * 'unaligned': Value image resides in a different coordinate space or resolution
-       (e.g., lower-resolution mass spectrometry or secondary imaging grids) linked
-       via a 3x3 affine/projective transformation matrix (.i2r.json). Each ROI polygon
-       is dilated in native ROI coordinate space first, projected into the target image
-       coordinate space, and rasterized within its local bounding box into flat 1D
-       index arrays (`flat_roi_ids`, `flat_pixel_indices`). This preserves overlapping
-       ROIs that map to the same target pixel and avoids subsampling loss.
-   - Quantifies mean intensity per ROI across strictly positive, finite pixels
-     (`(val > 0) & np.isfinite(val)`) using vectorized 1D `np.bincount` reductions.
-
-3. Multi-Sample Execution:
-   - Resolves per-sample file paths/globs declared in `VAL_CONFIGS`, quantifies each
-     sample directory, and concatenates all samples into a unified Parquet dataset.
+Core Architecture (GeometryQuantifier):
+- Converts physical dilation distances (in micrometers) to ROI coordinate pixels
+  using the ROI table's pixel resolution (`dilation_px = int(dilation_um / resolution)`),
+  defaulting to a resolution of 1.0 when not specified in the table or configuration.
+- Supports two image alignment modes:
+  * 'aligned': Value image shares the same coordinate grid as the ROI polygons.
+    - `overlapping=False` (default): All ROIs are rasterized onto a shared 2D label
+      canvas once per sample, expanded via Voronoi Euclidean distance transform, and
+      aggregated with vectorized `np.lexsort` / `np.bincount`.
+    - `overlapping=True`: Each ROI is rasterized independently in its own local
+      bounding box so overlapping polygons do not overwrite each other, computing
+      only the per-ROI median (or mean) over strictly positive finite pixels.
+  * 'unaligned': Value image resides in a different coordinate space or resolution
+    linked via a 3x3 affine/projective transformation matrix (.i2r.json). Each ROI
+    polygon is dilated in native ROI space, projected into the target image space,
+    and rasterized into flat 1D `(flat_roi_ids, flat_pixel_indices)` arrays, which
+    naturally preserves overlapping ROIs.
+- Quantifies per-ROI median (or mean) across strictly positive, finite pixels
+  (`(val > 0) & np.isfinite(val)`).
 """
 
 import os
@@ -55,12 +47,12 @@ CONFIG = {
     # Root directory containing sample subdirectories
     'base_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root",
     'samples': None,  # List of sample folder names (e.g. ['S21-K21_198_3', 'S24-K21_273_3']), or None to process all matching folders in base_dir
-    'roi_file_pattern': "{sample_id}_af_ftu_rois-regions.parquet",
+    'roi_file_pattern': "{sample_id}_enriched_cell_rois-k5.parquet",
 
     # Output destination for the concatenated multi-sample Parquet dataset
-    'output_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\af_ftu_rois-all",
-    'output_filename': "af_ftu_rois.parquet",
-    'save_per_sample_parquet': True,
+    'output_dir': r"C:\Users\jvill\OneDrive - UC San Diego\integrated_pipeline\WSI_data\WSI_data\Dataset_Root\rois-FIB-DN-ftu-glom-all",
+    'output_filename': "cell_rois_collagen_12_09_06.parquet",
+    'save_per_sample_parquet': False,
     'export_csv': True,
 
     # Default ROI coordinate space resolution (µm per pixel) if not present in the ROI table.
@@ -68,11 +60,16 @@ CONFIG = {
 
     # Physical dilation distances (µm) converted via int(dilation_um / resolution)
     'int_dilation_um': 2,
-    'col_dilation_um': 5,
+    'col_dilation_um': 20,
 
-    # Mask extraction parameters (used when extracting new ROI tables from 3D masks)
-    'min_instance_size': 10,
-    'approx_epsilon': 0.8,
+    # Set True when ROIs may overlap (uses independent local-bbox masks for aligned images)
+    'overlapping': False,
+
+    # Aggregation across positive finite pixels within each ROI ('median' or 'mean')
+    'roi_pixel_agg': 'median',
+    # Per-sample robust normalization ((x - median) / IQR) across non-NaN ROI medians
+    'robust_normalize_per_sample': True,
+    'skip_robust_norm_cols': ['Collagen_Thickness', 'Collagen_Coherence'],
 }
 
 # Optional sample-level experimental metadata attached during multi-sample processing
@@ -81,94 +78,63 @@ METADATA = {
     'S21-K21_198_3': {'condition': 'Reference'},
 }
 
-# Slice index to biological cluster mapping for 3D mask extraction
-MASK_DICTS = {
-    20: {'slice_name': "Cluster1", 'unit': "Glomeruli | Podo, CD31", 'group': "GLOM"},
-    15: {'slice_name': "Cluster2", 'unit': "PT | LRP2", 'group': "PT"},
-    19: {'slice_name': "Cluster3", 'unit': "PT | AQP1, CD90", 'group': "PT"},
-    16: {'slice_name': "Cluster4", 'unit': "PT | CD90", 'group': "PT"},
-    9: {'slice_name': "Cluster5", 'unit': "PT | PROM1/VCAM1", 'group': "PT"},
-    18: {'slice_name': "Cluster6", 'unit': "TDL | AQP1, Cyto8", 'group': "TDL"},
-    26: {'slice_name': "Cluster7", 'unit': "TDL | AQP1, Cyto8", 'group': "TDL"},
-    1: {'slice_name': "Cluster8", 'unit': "TAL | NaK/UMOD", 'group': "TAL"},
-    0: {'slice_name': "Cluster9", 'unit': "TAL | UMOD", 'group': "TAL"},
-    23: {'slice_name': "Cluster10", 'unit': "TAL | UMOD", 'group': "TAL"},
-    25: {'slice_name': "Cluster11", 'unit': "DCT | SLC12a3", 'group': "DCT"},
-    2: {'slice_name': "Cluster12", 'unit': "DN | Cyto8", 'group': "DN"},
-    3: {'slice_name': "Cluster13", 'unit': "DN | Cyto8", 'group': "DN"},
-    24: {'slice_name': "Cluster14", 'unit': "DN | Cyto8", 'group': "DN"},
-    12: {'slice_name': "Cluster15", 'unit': "DN | Cyto8, Bcat", 'group': "DN"},
-    21: {'slice_name': "Cluster16", 'unit': "DN | Cyto8, Bcat, Ecad", 'group': "DN"},
-    17: {'slice_name': "Cluster17", 'unit': "DN | Cyto8, Ecad", 'group': "DN"},
-    10: {'slice_name': "Cluster18", 'unit': "Endothelium | CD31", 'group': "VASC"},
-    4: {'slice_name': "Cluster19", 'unit': "Endothelium | CD31, Podo", 'group': "VASC"},
-    5: {'slice_name': "Cluster20", 'unit': "Pericytes | CD90, CD31(-)", 'group': "VASC"},
-    14: {'slice_name': "Cluster21", 'unit': "VSMCs | aSMA", 'group': "VASC"},
-    22: {'slice_name': "Cluster22", 'unit': "Immune | CD20", 'group': "IMMUNE"},
-    8: {'slice_name': "Cluster23", 'unit': "Immune - MP | CD45, CD206", 'group': "IMMUNE"},
-    11: {'slice_name': "Cluster24", 'unit': "Immune - T | CD3, CD4", 'group': "IMMUNE"},
-    13: {'slice_name': "Cluster25", 'unit': "Immune - T | CD3, CD8", 'group': "IMMUNE"},
-    6: {'slice_name': "Cluster26", 'unit': "Interstitial cells | IGFBP7", 'group': "INTERSTITIAL"},
-    7: {'slice_name': "Cluster27", 'unit': "Undefined / Other", 'group': "OTHER"},
-}
-
 # Scheduled value image configurations.
 # Paths may contain {sample_dir}, {sample_id}, or {core_id} placeholders and glob wildcards (*).
 VAL_CONFIGS = [
-    {
-        'name': 'Negative_Ion',
-        'type': 'unaligned',
-        'image_path': r"{sample_dir}\values\*neg_ion.tiff",
-        'annotations': r"{sample_dir}\annotations\neg_ion-annotations.csv",
-        'transform_json': r"{sample_dir}\transform\*neg_ion*.i2r.json",
-        'reverse_transform': True,
-        'dilation_um': CONFIG['int_dilation_um'],
-        'prefix': '',
-    },
-    {
-        'name': 'Positive_Ion',
-        'type': 'unaligned',
-        'image_path': r"{sample_dir}\values\*pos_ion.tiff",
-        'annotations': r"{sample_dir}\annotations\pos_ion-annotations.csv",
-        'transform_json': r"{sample_dir}\transform\*pos_ion*.i2r.json",
-        'reverse_transform': True,
-        'dilation_um': CONFIG['int_dilation_um'],
-        'prefix': '',
-    },
-    {
-        'name': 'Redox_Ratio',
-        'type': 'aligned',
-        'image_path': r"{sample_dir}\values\*-Redox-ratio.ome.tif*",
-        'annotations': {0: 'Redox'},
-        'transform_json': None,
-        'reverse_transform': False,
-        'dilation_um': CONFIG['int_dilation_um'],
-        'prefix': '',
-    },
-    {
-        'name': 'Lipid_Unsaturation_Ratio',
-        'type': 'aligned',
-        'image_path': r"{sample_dir}\values\*-Lipid_Unsaturation-ratio.ome.tif*",
-        'annotations': {0: 'Lipid_Unsaturation'},
-        'transform_json': None,
-        'reverse_transform': False,
-        'dilation_um': CONFIG['int_dilation_um'],
-        'prefix': '',
-    },
-    {
-        'name': 'Lipid_to_Protein_Ratio',
-        'type': 'aligned',
-        'image_path': r"{sample_dir}\values\*-Lipid_to_Protein-ratio.ome.tif*",
-        'annotations': {0: 'Lipid_to_Protein'},
-        'transform_json': None,
-        'reverse_transform': False,
-        'dilation_um': CONFIG['int_dilation_um'],
-        'prefix': '',
-    },
+    # {
+    #     'name': 'Negative_Ion',
+    #     'type': 'unaligned',
+    #     'image_path': r"{sample_dir}\values\*neg_ion.tiff",
+    #     'annotations': r"{sample_dir}\annotations\neg_ion-annotations.csv",
+    #     'transform_json': r"{sample_dir}\transform\*neg_ion*.i2r.json",
+    #     'reverse_transform': True,
+    #     'dilation_um': CONFIG['int_dilation_um'],
+    #     'prefix': '',
+    # },
+    # {
+    #     'name': 'Positive_Ion',
+    #     'type': 'unaligned',
+    #     'image_path': r"{sample_dir}\values\*pos_ion.tiff",
+    #     'annotations': r"{sample_dir}\annotations\pos_ion-annotations.csv",
+    #     'transform_json': r"{sample_dir}\transform\*pos_ion*.i2r.json",
+    #     'reverse_transform': True,
+    #     'dilation_um': CONFIG['int_dilation_um'],
+    #     'prefix': '',
+    # },
+    # {
+    #     'name': 'Redox_Ratio',
+    #     'type': 'aligned',
+    #     'image_path': r"{sample_dir}\values\*-Redox-ratio.ome.tif*",
+    #     'annotations': {0: 'Redox'},
+    #     'transform_json': None,
+    #     'reverse_transform': False,
+    #     'dilation_um': CONFIG['int_dilation_um'],
+    #     'prefix': '',
+    # },
+    # {
+    #     'name': 'Lipid_Unsaturation_Ratio',
+    #     'type': 'aligned',
+    #     'image_path': r"{sample_dir}\values\*-Lipid_Unsaturation-ratio.ome.tif*",
+    #     'annotations': {0: 'Lipid_Unsaturation'},
+    #     'transform_json': None,
+    #     'reverse_transform': False,
+    #     'dilation_um': CONFIG['int_dilation_um'],
+    #     'prefix': '',
+    # },
+    # {
+    #     'name': 'Lipid_to_Protein_Ratio',
+    #     'type': 'aligned',
+    #     'image_path': r"{sample_dir}\values\*-Lipid_to_Protein-ratio.ome.tif*",
+    #     'annotations': {0: 'Lipid_to_Protein'},
+    #     'transform_json': None,
+    #     'reverse_transform': False,
+    #     'dilation_um': CONFIG['int_dilation_um'],
+    #     'prefix': '',
+    # },
     {
         'name': 'Collagen_Thickness',
         'type': 'aligned',
-        'image_path': r"{sample_dir}\values\*-Collagen_Thickness-collagen.ome.tif*",
+        'image_path': r"{sample_dir}\values\*-Collagen_Thickness-collagen*tif*",
         'annotations': {0: 'Collagen_Thickness'},
         'transform_json': None,
         'reverse_transform': False,
@@ -178,7 +144,7 @@ VAL_CONFIGS = [
     {
         'name': 'Collagen_Coherence',
         'type': 'aligned',
-        'image_path': r"{sample_dir}\values\*-Collagen_Coherence-collagen.ome.tif*",
+        'image_path': r"{sample_dir}\values\*-Collagen_Coherence-collagen*tif*",
         'annotations': {0: 'Collagen_Coherence'},
         'transform_json': None,
         'reverse_transform': False,
@@ -355,141 +321,8 @@ def load_affine_matrix(
 # 3. 3D MASK INSTANCE EXTRACTOR
 # ==============================================================================
 
-class FastMaskExtractor:
-    """
-    Extracts discrete ROI instances, spatial moments centroids, pixel areas,
-    and simplified polygon vertices from 2D/3D OME-TIFF binary masks.
-    """
-
-    def __init__(self, min_instance_size: int = 10, approx_epsilon: float = 1.0):
-        self.min_instance_size = min_instance_size
-        self.approx_epsilon = approx_epsilon
-        self.records: List[Dict[str, Any]] = []
-
-    def extract_from_3d_ome(
-        self,
-        mask_path: str,
-        cluster_dict: Optional[Dict[int, Dict[str, str]]] = None,
-        sample_id: str = "Sample",
-        max_slices: Optional[int] = None,
-        dilation_px: int = 0
-    ) -> pd.DataFrame:
-        """
-        Extract discrete ROI instances from each slice of a 3D OME-TIFF mask.
-        """
-        t0 = time.time()
-        print("=" * 75)
-        print("  3D Mask Instance Extraction")
-        print("=" * 75)
-        print(f"Mask file:          {mask_path}")
-        print(f"Sample ID:          {sample_id}")
-        print(f"Min instance area:  {self.min_instance_size} px")
-        if dilation_px > 0:
-            print(f"Mask dilation:      {dilation_px} px (applied before contour extraction)")
-
-        if not os.path.exists(mask_path):
-            raise FileNotFoundError(f"Mask file not found: {mask_path}")
-
-        image_name = os.path.basename(mask_path)
-        cluster_dict = cluster_dict or {}
-        self.records = []
-        roi_counter = 0
-
-        with tifffile.TiffFile(mask_path) as tif:
-            num_slices = len(tif.pages)
-            if max_slices:
-                num_slices = min(num_slices, max_slices)
-
-            page0 = tif.pages[0]
-            height, width = page0.shape[-2], page0.shape[-1]
-            print(f"Canvas dimensions:  {height:,} x {width:,} | Slices: {num_slices}")
-
-            for c_idx in range(num_slices):
-                t_slice = time.time()
-                sl_meta = cluster_dict.get(c_idx, {})
-                slice_name = sl_meta.get('slice_name', f"Cluster_{c_idx+1}")
-                unit_label = sl_meta.get('unit', slice_name)
-                group_label = sl_meta.get('group', "")
-
-                sl_arr = tif.pages[c_idx].asarray()
-                bin_mask = (sl_arr > 0).astype(np.uint8)
-                nz_count = int(np.count_nonzero(bin_mask))
-                if nz_count == 0:
-                    continue
-
-                if dilation_px > 0:
-                    kernel_d = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilation_px + 1, 2 * dilation_px + 1))
-                    bin_mask = cv2.dilate(bin_mask, kernel_d)
-
-                contours, _ = cv2.findContours(bin_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                slice_extracted = 0
-
-                for cnt in contours:
-                    area = cv2.contourArea(cnt)
-                    if area < self.min_instance_size:
-                        continue
-
-                    approx = cv2.approxPolyDP(cnt, self.approx_epsilon, True)
-                    pts = approx.reshape(-1, 2)
-                    if len(pts) < 3:
-                        continue
-
-                    M = cv2.moments(cnt)
-                    if M['m00'] != 0:
-                        cx = float(M['m10'] / M['m00'])
-                        cy = float(M['m01'] / M['m00'])
-                    else:
-                        cx = float(pts[:, 0].mean())
-                        cy = float(pts[:, 1].mean())
-
-                    roi_counter += 1
-                    slice_extracted += 1
-
-                    self.records.append({
-                        'UID': f"{sample_id}_{slice_name}_{roi_counter}",
-                        'Sample_ID': sample_id,
-                        'Image_Name': image_name,
-                        'ROI_instance': roi_counter,
-                        'ROI_Number': roi_counter,
-                        'Region_Index': '',
-                        'Label': slice_name,
-                        'unit': unit_label,
-                        'group': group_label,
-                        'grouping': group_label,
-                        'Vertices_JSON': json.dumps(pts.tolist()),
-                        'Centroid_X': round(cx, 2),
-                        'Centroid_Y': round(cy, 2),
-                        'Area_px': int(round(area)),
-                        'Image_Width': int(width),
-                        'Image_Height': int(height),
-                        'slice_index': c_idx,
-                    })
-
-                dt = time.time() - t_slice
-                print(f"  Slice {c_idx:2d} ({slice_name:12s}): {slice_extracted:6,d} ROIs extracted in {dt:.2f}s")
-
-        df = pd.DataFrame(self.records)
-        print("=" * 75)
-        print(f"Extraction Complete: {len(df):,d} total ROIs in {time.time() - t0:.2f}s")
-        print("=" * 75)
-        return df
-
-    def save(self, df: pd.DataFrame, out_path: str, export_csv: bool = False):
-        """Save ROI table to Parquet and optionally CSV."""
-        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        base = os.path.splitext(out_path)[0]
-        parquet_path = f"{base}.parquet"
-        df.to_parquet(parquet_path, index=False)
-        print(f"Saved {len(df):,d} ROIs ({len(df.columns)} cols) to:")
-        print(f"  Parquet: {parquet_path}")
-        if export_csv:
-            csv_path = f"{base}.csv"
-            df.to_csv(csv_path, index=False)
-            print(f"  CSV:     {csv_path}")
-
-
 # ==============================================================================
-# 4. MULTI-SCALE GEOMETRY-DILATED QUANTIFIER
+# 3. MULTI-SCALE GEOMETRY-DILATED QUANTIFIER
 # ==============================================================================
 
 class GeometryQuantifier:
@@ -514,12 +347,14 @@ class GeometryQuantifier:
         self.default_resolution = float(default_resolution) if default_resolution and default_resolution > 0 else 1.0
         self._aligned_base_canvas_cache: Dict[Tuple, np.ndarray] = {}
         self._aligned_dilated_cache: Dict[Tuple, Tuple[np.ndarray, np.ndarray]] = {}
+        self._aligned_bbox_cache: Dict[Tuple, List[Optional[Tuple[int, int, int, int, np.ndarray]]]] = {}
         self._unaligned_index_cache: Dict[Tuple, Tuple[np.ndarray, np.ndarray]] = {}
 
     def clear_cache(self):
         """Clear all cached canvases and coordinate lookup arrays."""
         self._aligned_base_canvas_cache.clear()
         self._aligned_dilated_cache.clear()
+        self._aligned_bbox_cache.clear()
         self._unaligned_index_cache.clear()
 
     @staticmethod
@@ -765,6 +600,40 @@ class GeometryQuantifier:
         self._unaligned_index_cache[cache_key] = (flat_roi_ids, flat_pixel_indices)
         return flat_roi_ids, flat_pixel_indices
 
+    @staticmethod
+    def _aggregate_roi_values(
+        roi_ids: np.ndarray,
+        vals: np.ndarray,
+        n_rois: int,
+        agg: str = "median",
+        one_based: bool = False,
+    ) -> np.ndarray:
+        """Vectorized per-ROI median (or mean) over positive finite pixel values."""
+        out = np.full(n_rois, np.nan, dtype=np.float32)
+        if len(roi_ids) == 0:
+            return out
+        ids0 = (roi_ids.astype(np.int64, copy=False) - 1) if one_based else roi_ids.astype(np.int64, copy=False)
+        mode = str(agg or "median").strip().lower()
+        if mode == "mean":
+            counts = np.bincount(ids0, minlength=n_rois)
+            sums = np.bincount(ids0, weights=vals, minlength=n_rois)
+            return np.divide(sums, counts, out=out, where=counts > 0)
+        if mode != "median":
+            raise ValueError(f"Unsupported ROI pixel aggregation '{agg}'. Use 'median' or 'mean'.")
+
+        order = np.lexsort((vals, ids0))
+        s_ids = ids0[order]
+        s_vals = vals[order]
+        counts = np.bincount(s_ids, minlength=n_rois)
+        nz = np.flatnonzero(counts > 0)
+        if len(nz) == 0:
+            return out
+        starts = np.cumsum(counts) - counts
+        i_lo = starts[nz] + (counts[nz] - 1) // 2
+        i_hi = starts[nz] + counts[nz] // 2
+        out[nz] = (0.5 * (s_vals[i_lo] + s_vals[i_hi])).astype(np.float32)
+        return out
+
     def quantify_unaligned_image(
         self,
         df: pd.DataFrame,
@@ -774,15 +643,17 @@ class GeometryQuantifier:
         dilation_um: Optional[float] = None,
         dilation_px: Optional[int] = None,
         prefix: str = "",
-        use_inverse: bool = True
+        use_inverse: bool = True,
+        agg: str = "median",
     ) -> pd.DataFrame:
         """
         Quantify an unaligned multi-channel or single-channel image by dilating ROI
         polygons in native ROI space, projecting them into the target image space via
-        `transform_json`, and averaging strictly positive finite pixels per ROI.
+        `transform_json`, and computing the median (or mean) of strictly positive
+        finite pixels per ROI.
         """
         t0 = time.time()
-        print(f"\n--- Quantifying Unaligned Image: {os.path.basename(image_path)} ---")
+        print(f"\n--- Quantifying Unaligned Image ({agg}): {os.path.basename(image_path)} ---")
         if not os.path.exists(image_path):
             print(f"[Warning] Image not found: {image_path}, skipping.")
             return df
@@ -824,17 +695,11 @@ class GeometryQuantifier:
                     valid_mask = (sampled_vals > 0) & np.isfinite(sampled_vals)
                     valid_roi_ids = flat_roi_ids[valid_mask]
                     valid_vals = sampled_vals[valid_mask].astype(np.float64, copy=False)
-
-                    counts = np.bincount(valid_roi_ids, minlength=n_rois)
-                    sums = np.bincount(valid_roi_ids, weights=valid_vals, minlength=n_rois)
-                    val_results[c] = np.divide(
-                        sums,
-                        counts,
-                        out=np.full(n_rois, np.nan, dtype=np.float32),
-                        where=counts > 0
+                    val_results[c] = self._aggregate_roi_values(
+                        valid_roi_ids, valid_vals, n_rois=n_rois, agg=agg, one_based=False
                     )
 
-            print(f"  Quantified {num_channels} channels (positive finite pixels) in {time.time() - t_scan:.2f}s")
+            print(f"  Quantified {num_channels} channels ({agg} of positive finite pixels) in {time.time() - t_scan:.2f}s")
 
             new_cols = {}
             for c in range(num_channels):
@@ -912,15 +777,16 @@ class GeometryQuantifier:
         annotations_source: Union[str, Dict, None],
         dilation_um: Optional[float] = None,
         dilation_px: Optional[int] = None,
-        prefix: str = ""
+        prefix: str = "",
+        agg: str = "median",
     ) -> pd.DataFrame:
         """
         Quantify an aligned image stack sharing the ROI coordinate space using cached
-        full-canvas polygon rasterization, Voronoi EDT dilation, and 1D `np.bincount`
-        averaging over strictly positive finite pixels.
+        full-canvas polygon rasterization, Voronoi EDT dilation, and vectorized per-ROI
+        median (or mean) over strictly positive finite pixels.
         """
         t0 = time.time()
-        print(f"\n--- Quantifying Aligned Image: {os.path.basename(image_path)} ---")
+        print(f"\n--- Quantifying Aligned Image ({agg}): {os.path.basename(image_path)} ---")
         if not os.path.exists(image_path):
             print(f"[Warning] Image not found: {image_path}, skipping.")
             return df
@@ -959,17 +825,11 @@ class GeometryQuantifier:
                 pos_finite = (active_vals > 0) & np.isfinite(active_vals)
                 valid_ids = active_ids[pos_finite]
                 valid_vals = active_vals[pos_finite].astype(np.float64, copy=False)
-
-                counts = np.bincount(valid_ids, minlength=n_rois + 1)[1:]
-                sums = np.bincount(valid_ids, weights=valid_vals, minlength=n_rois + 1)[1:]
-                val_results[c] = np.divide(
-                    sums,
-                    counts,
-                    out=np.full(n_rois, np.nan, dtype=np.float32),
-                    where=counts > 0
+                val_results[c] = self._aggregate_roi_values(
+                    valid_ids, valid_vals, n_rois=n_rois, agg=agg, one_based=True
                 )
 
-            print(f"  Quantified {num_channels} channels (positive finite pixels) in {time.time() - t_scan:.2f}s")
+            print(f"  Quantified {num_channels} channels ({agg} of positive finite pixels) in {time.time() - t_scan:.2f}s")
 
             new_cols = {}
             for c in range(num_channels):
@@ -985,11 +845,121 @@ class GeometryQuantifier:
         print(f"Aligned image quantification finished in {time.time() - t0:.2f}s")
         return df
 
-    def run_scheduled_quantification(self, df: pd.DataFrame, configs: List[Dict[str, Any]]) -> pd.DataFrame:
+    def _get_or_build_aligned_overlapping_crops(
+        self,
+        df: pd.DataFrame,
+        canvas_h: int,
+        canvas_w: int,
+        dilation_px: int,
+    ) -> List[Optional[Tuple[int, int, int, int, np.ndarray]]]:
+        """Cache per-ROI local bounding-box boolean masks for overlapping aligned ROIs."""
+        sample_key = self._resolve_sample_key(df)
+        cache_key = (sample_key, int(canvas_h), int(canvas_w), len(df), int(dilation_px))
+        if cache_key in self._aligned_bbox_cache:
+            return self._aligned_bbox_cache[cache_key]
+
+        roi_crops: List[Optional[Tuple[int, int, int, int, np.ndarray]]] = []
+        for v_entry in df['Vertices_JSON'].values:
+            try:
+                pts_list = json.loads(v_entry) if isinstance(v_entry, str) else v_entry
+                pts = np.asarray(pts_list, dtype=np.float64)
+                if pts.ndim != 2 or len(pts) < 3:
+                    roi_crops.append(None)
+                    continue
+            except Exception:
+                roi_crops.append(None)
+                continue
+
+            pts_use = self._dilate_polygon_vertices(pts, dilation_px) if dilation_px > 0 else pts
+            pts_r = np.round(pts_use).astype(np.int32)
+            x0 = max(0, int(pts_r[:, 0].min()))
+            x1 = min(canvas_w - 1, int(pts_r[:, 0].max()))
+            y0 = max(0, int(pts_r[:, 1].min()))
+            y1 = min(canvas_h - 1, int(pts_r[:, 1].max()))
+            if x1 < x0 or y1 < y0:
+                roi_crops.append(None)
+                continue
+            lmask = np.zeros((y1 - y0 + 1, x1 - x0 + 1), dtype=np.uint8)
+            cv2.fillPoly(lmask, [(pts_r - [x0, y0]).reshape((-1, 1, 2))], 1)
+            roi_crops.append((y0, y1 + 1, x0, x1 + 1, lmask.astype(bool)))
+
+        self._aligned_bbox_cache[cache_key] = roi_crops
+        return roi_crops
+
+    def quantify_aligned_overlapping(
+        self,
+        df: pd.DataFrame,
+        image_path: str,
+        annotations_source: Union[str, Dict, None],
+        dilation_um: Optional[float] = None,
+        dilation_px: Optional[int] = None,
+        prefix: str = "",
+        agg: str = "median",
+    ) -> pd.DataFrame:
+        """
+        Quantify an aligned image stack for potentially overlapping ROIs using
+        independent local bounding-box masks, computing only the per-ROI median
+        (or mean) over strictly positive finite pixels.
+        """
+        t0 = time.time()
+        mode = str(agg or "median").strip().lower()
+        if mode not in ("median", "mean"):
+            raise ValueError(f"Unsupported ROI pixel aggregation '{agg}'. Use 'median' or 'mean'.")
+
+        print(f"\n--- Quantifying Overlapping Aligned Image ({mode}): {os.path.basename(image_path)} ---")
+        if not os.path.exists(image_path):
+            print(f"[Warning] Image not found: {image_path}, skipping.")
+            return df
+
+        roi_res = resolve_roi_resolution(df, default_resolution=self.default_resolution)
+        resolved_dilation_px = compute_dilation_pixels(dilation_um, resolution=roi_res, fallback_px=dilation_px)
+
+        with tifffile.TiffFile(image_path) as tif:
+            num_channels = len(tif.pages)
+            page0 = tif.pages[0]
+            canvas_h, canvas_w = page0.shape[-2], page0.shape[-1]
+            n_rois = len(df)
+            roi_crops = self._get_or_build_aligned_overlapping_crops(
+                df=df, canvas_h=canvas_h, canvas_w=canvas_w, dilation_px=resolved_dilation_px
+            )
+            channel_names = load_channel_annotations(annotations_source, num_channels)
+            val_results = np.full((num_channels, n_rois), np.nan, dtype=np.float32)
+
+            t_scan = time.time()
+            for c in range(num_channels):
+                img_2d = page0.asarray() if c == 0 else tif.pages[c].asarray()
+                out_c = val_results[c]
+                for r_i, crop_spec in enumerate(roi_crops):
+                    if crop_spec is None:
+                        continue
+                    y0, y1, x0, x1, bmask = crop_spec
+                    sub_v = img_2d[y0:y1, x0:x1][bmask]
+                    pv = sub_v[(sub_v > 0) & np.isfinite(sub_v)]
+                    if len(pv) > 0:
+                        out_c[r_i] = float(np.median(pv) if mode == "median" else np.mean(pv, dtype=np.float64))
+
+            print(f"  Quantified {num_channels} channels ({mode} of positive finite pixels) in {time.time() - t_scan:.2f}s")
+
+            new_cols = {f"{prefix}{channel_names.get(c, f'Channel_{c}')}": val_results[c] for c in range(num_channels)}
+            overlap_cols = [c for c in new_cols.keys() if c in df.columns]
+            if overlap_cols:
+                df = df.drop(columns=overlap_cols)
+            df = pd.concat([df, pd.DataFrame(new_cols, index=df.index)], axis=1)
+
+        print(f"Overlapping aligned image quantification finished in {time.time() - t0:.2f}s")
+        return df
+
+    def run_scheduled_quantification(
+        self,
+        df: pd.DataFrame,
+        configs: List[Dict[str, Any]],
+        default_agg: str = "median",
+        overlapping: bool = False,
+    ) -> pd.DataFrame:
         """Execute scheduled quantification across all configured aligned and unaligned value images."""
         t_all = time.time()
         print("=" * 75)
-        print("  Starting Multi-Scale Scheduled Quantification")
+        print(f"  Starting Multi-Scale Scheduled Quantification (agg='{default_agg}', overlapping={overlapping})")
         print("=" * 75)
         print(f"Total ROIs: {len(df):,d} | Value Image Sets: {len(configs)}")
 
@@ -1000,6 +970,7 @@ class GeometryQuantifier:
             dil_um = cfg.get('dilation_um')
             dil_px = cfg.get('dilation_px')
             prefix = cfg.get('prefix', '')
+            cfg_agg = str(cfg.get('agg', default_agg))
 
             if img_type == 'unaligned':
                 use_inv = cfg.get('use_inverse', cfg.get('reverse_transform', True))
@@ -1011,16 +982,19 @@ class GeometryQuantifier:
                     dilation_um=dil_um,
                     dilation_px=dil_px,
                     prefix=prefix,
-                    use_inverse=use_inv
+                    use_inverse=use_inv,
+                    agg=cfg_agg,
                 )
             elif img_type == 'aligned':
-                df = self.quantify_aligned_image(
+                aligned_fn = self.quantify_aligned_overlapping if overlapping else self.quantify_aligned_image
+                df = aligned_fn(
                     df=df,
                     image_path=img_path,
                     annotations_source=annots,
                     dilation_um=dil_um,
                     dilation_px=dil_px,
-                    prefix=prefix
+                    prefix=prefix,
+                    agg=cfg_agg,
                 )
             else:
                 print(f"[Warning] Unrecognized config type '{img_type}' for '{cfg.get('name')}', skipping.")
@@ -1032,7 +1006,7 @@ class GeometryQuantifier:
 
 
 # ==============================================================================
-# 5. MULTI-SAMPLE PATH RESOLUTION & PIPELINE RUNNER
+# 4. MULTI-SAMPLE PATH RESOLUTION & PIPELINE RUNNER
 # ==============================================================================
 
 def _resolve_path_template(
@@ -1076,6 +1050,50 @@ def resolve_sample_val_configs(
         c_copy['transform_json'] = _resolve_path_template(cfg.get('transform_json'), sample_dir, sample_id)
         resolved_list.append(c_copy)
     return resolved_list
+
+
+def robust_normalize_roi_medians_per_sample(
+    df: pd.DataFrame,
+    feature_cols: List[str],
+    sample_col: str = "Sample_ID",
+    skip_cols: Optional[List[str]] = None,
+    mask_s24_redox: bool = True,
+) -> pd.DataFrame:
+    """
+    Robust-normalize ROI median measurements per biological sample across non-NaN ROI instances:
+        normed = (x - median_sample(x)) / IQR_sample(x)
+
+    Physical/dimensionless columns listed in ``skip_cols`` (e.g. ``Collagen_Thickness``,
+    ``Collagen_Coherence``) are preserved untouched in their physical units.
+    """
+    skip_set = set(skip_cols or [])
+    target_cols = [c for c in feature_cols if c in df.columns and c not in skip_set]
+    df_out = df.copy()
+    if not target_cols:
+        return df_out
+
+    if mask_s24_redox and "Redox" in df_out.columns and sample_col in df_out.columns:
+        s24_mask = df_out[sample_col].astype(str).str.contains("S24", na=False)
+        if s24_mask.any():
+            df_out.loc[s24_mask, "Redox"] = np.nan
+
+    df_out[target_cols] = df_out[target_cols].astype(np.float64)
+    if sample_col in df_out.columns:
+        group_indices = df_out.groupby(sample_col, observed=True).groups.items()
+    else:
+        group_indices = [("ALL", df_out.index)]
+
+    for _, sub_idx in group_indices:
+        sub_vals = df_out.loc[sub_idx, target_cols]
+        # Exclude non-finite values; pandas median/quantile skip NaNs automatically
+        sub_vals = sub_vals.where(np.isfinite(sub_vals))
+        med = sub_vals.median(skipna=True)
+        q75 = sub_vals.quantile(0.75)
+        q25 = sub_vals.quantile(0.25)
+        iqr = (q75 - q25).replace(0.0, np.nan)
+        df_out.loc[sub_idx, target_cols] = (sub_vals - med) / iqr
+
+    return df_out
 
 
 def run_multi_sample_pipeline(
@@ -1133,8 +1151,13 @@ def run_multi_sample_pipeline(
         if sample_id in METADATA and 'condition' in METADATA[sample_id]:
             df_sample['condition'] = METADATA[sample_id]['condition']
 
+        roi_agg = str(config.get('roi_pixel_agg', 'median'))
+        overlapping = bool(config.get('overlapping', False))
+        pre_cols = set(df_sample.columns)
         sample_val_configs = resolve_sample_val_configs(sample_dir, val_configs=val_configs)
-        df_quant = quantifier.run_scheduled_quantification(df_sample, sample_val_configs)
+        df_quant = quantifier.run_scheduled_quantification(
+            df_sample, sample_val_configs, default_agg=roi_agg, overlapping=overlapping
+        )
         quantifier.clear_cache()
 
         if config.get('save_per_sample_parquet', True):
@@ -1155,6 +1178,23 @@ def run_multi_sample_pipeline(
     df_combined.to_parquet(master_out_path, index=False)
     if export_csv:
         df_combined.to_csv(out_dir / f"{os.path.splitext(out_filename)[0]}.csv", index=False)
+
+    if config.get('robust_normalize_per_sample', True):
+        quant_cols = [c for c in df_combined.columns if c not in pre_cols and pd.api.types.is_numeric_dtype(df_combined[c])]
+        skip_norm = list(config.get('skip_robust_norm_cols', ['Collagen_Thickness', 'Collagen_Coherence']))
+        df_processed = robust_normalize_roi_medians_per_sample(
+            df_combined,
+            feature_cols=quant_cols,
+            sample_col='Sample_ID',
+            skip_cols=skip_norm,
+            mask_s24_redox=True,
+        )
+        proc_stem = os.path.splitext(out_filename)[0]
+        proc_out_path = out_dir / f"{proc_stem}_processed.parquet"
+        df_processed.to_parquet(proc_out_path, index=False)
+        if export_csv:
+            df_processed.to_csv(out_dir / f"{proc_stem}_processed.csv", index=False)
+        print(f"  Processed (robust-normalized) Parquet saved: {proc_out_path}")
 
     print("\n" + "=" * 80)
     print(f"Multi-Sample Pipeline Complete in {time.time() - t_start:.2f}s!")
